@@ -1,6 +1,6 @@
 //! 开机自启(SMAppService;Task 20,PoC-5 定稿结论落地)。
 //!
-//! PoC-5(`scripts/poc/poc5_autostart/`,结论见 `docs/specs/v2-ui/poc-results.md`):
+//! PoC-5(源码已随 scripts/poc/ 移出仓库,见 git 历史 9c64d1b;结论见 `docs/specs/v2-ui/poc-results.md`):
 //! - ad-hoc 签名 + `SMAppService.mainApp` 可用(无 sudo、无审批);三态
 //!   notFound(3) → register → enabled(1) → unregister → notRegistered(0);
 //! - 坑①:无 bundle 调 register **不报错**且注册出独立条目 —— 产品入口先校验

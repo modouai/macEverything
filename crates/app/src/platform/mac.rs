@@ -1,8 +1,8 @@
 //! macOS 平台补丁实现(objc2;unsafe 集中在 `platform` 模块的 mac.rs / mac_quicklook.rs,
 //! SAFETY 逐处注释)。
 //!
-//! Task 14 产品化 PoC-1 续 spike(NSPanel 改类五要素+两补丁;活样例
-//! `scripts/poc/poc1b_nspanel/src/main.rs`,结论见 docs/specs/v2-ui/poc-results.md):
+//! Task 14 产品化 PoC-1 续 spike(NSPanel 改类五要素+两补丁;活样例已随
+//! scripts/poc/ 移出仓库,见 git 历史 9c64d1b;结论见 docs/specs/v2-ui/poc-results.md):
 //!
 //! 1. 自定义 NSPanel 子类(`MacePalettePanel`,覆写 `canBecomeKeyWindow`/
 //!    `canBecomeMainWindow` → true)→ `object_setClass` 运行期换类;
