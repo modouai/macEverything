@@ -1,6 +1,7 @@
 # macEverything v2.0 图形界面 — PoC 验证结果
 
 > 记录阶段 A 五个 PoC 的实机验证结果，Task 2~5 完成后在本文件追加。
+> PoC 源码（`scripts/poc/`）已于 2026-11-30 移出仓库，结论落地在 `crates/app/src/platform/`、`hotkey.rs`、`autostart.rs`；下文各处 `scripts/poc/...` 路径指向 git 历史，取回：`git show 9c64d1b:scripts/poc/<name>/<file>`。
 > 验收环境：macOS 27.0（Apple Silicon、arm64）、双 4K 显示器（主屏 x∈[0,1920)，副屏 x∈[1920,3840)，各 1920x1080 逻辑点）。
 > 截图证据为本机 `/tmp/poc1-*.png`（重启后可能被系统清理）；窗口状态用 `CGWindowList` 清单（layer / onscreen / pid / bounds）取证。
 

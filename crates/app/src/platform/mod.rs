@@ -2,7 +2,7 @@
 //!
 //! 真实实现集中在 `platform/mac.rs` 与 `platform/mac_quicklook.rs`(objc2;unsafe 逐处 SAFETY);
 //! 生效配方与差分结论见 docs/specs/v2-ui/poc-results.md「必须的属性组合」,
-//! 活样例见 scripts/poc/poc1b_nspanel/src/main.rs。
+//! 活样例(PoC-1b spike)已随 scripts/poc/ 移出仓库,见 git 历史 9c64d1b。
 //!
 //! 非 macOS:同名空实现(本仓当前交付面仅 macOS;stub 只为保持 facade 可编译)。
 //! 调用点:根视口 `logic`(每帧核对/唤起)、悬浮条视口回调(重锚)、`App::on_exit`(还原类)。

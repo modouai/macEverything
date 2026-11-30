@@ -17,3 +17,6 @@ vendor/epaint/.cargo-ok
 
 # 视觉原型工作区（brainstorm 本地产物，不随仓库分发）
 /.superpowers/
+
+# CodeGraph 本地代码索引（SQLite，18MB 量级，不随仓库分发）
+/.codegraph/

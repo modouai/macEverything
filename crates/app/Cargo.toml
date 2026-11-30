@@ -140,7 +140,7 @@ global-hotkey = { version = "0.6", features = ["serde"] }
 # ~8MB 堆拷贝;版本随 engine 已入锁文件)。
 memmap2.workspace = true
 # Task 21:热键动作「主队列直调」(`DispatchQueue::main().exec_async`,不等被节流的帧)。
-# 版本与 PoC-4(scripts/poc/poc4_idle)实锁一致;macOS SDK 的 dispatch_get_main_queue
+# 版本与 PoC-4 实锁一致(源码已随 scripts/poc/ 移出仓库,见 git 历史 9c64d1b);macOS SDK 的 dispatch_get_main_queue
 # 已内联为全局量,直接声明符号会链接失败,故走该 crate(其实现即 `&_dispatch_main_q`)。
 dispatch2 = "0.3"
 anyhow = "1"
