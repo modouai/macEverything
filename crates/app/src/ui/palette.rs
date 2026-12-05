@@ -392,10 +392,9 @@ pub struct PaletteState {
     retained_query: Option<(String, Instant)>,
     /// 回填后待执行的全选(首帧聚焦时写 TextEditState)。
     select_all_pending: bool,
-    /// IME 组合开始前的输入文本(egui 组合开始会删除选区;取消组合时恢复)。
+    /// IME 组合开始前的输入文本(egui 组合开始会删除选区;组合未提交而输入
+    /// 变空时恢复)。
     ime_base_text: Option<String>,
-    /// 预编辑已清空、尚未见提交:组合取消待确认(下一帧空串复判时恢复)。
-    ime_cancel_pending: bool,
 }
 
 impl PaletteState {
@@ -500,7 +499,6 @@ impl PaletteState {
             retained_query: None,
             select_all_pending: false,
             ime_base_text: None,
-            ime_cancel_pending: false,
         }
     }
 
@@ -598,7 +596,6 @@ impl PaletteState {
         self.pending_empty_clear = false;
         self.select_all_pending = false;
         self.ime_base_text = None;
-        self.ime_cancel_pending = false;
     }
 
     /// 下发窗口高并记账(去重由调用点按策略判边沿;`h_resizes` 供证据与测试)。
@@ -1242,9 +1239,11 @@ impl PaletteState {
             if !self.input.is_empty() {
                 // 驻留快照:只记用户真实上屏的非空查询(回填/程序赋值不经此块)。
                 self.retained_query = Some((self.input.clone(), now));
-                // 已上屏新内容:任何待定的组合取消恢复都作废(不得覆盖用户输入)。
-                self.ime_base_text = None;
-                self.ime_cancel_pending = false;
+                // 已上屏新内容:组合基线作废。组合中的预编辑/退格不算新内容
+                // (`ime_composing` 为真),否则退格删预编辑会丢掉恢复基线。
+                if !self.ime_composing {
+                    self.ime_base_text = None;
+                }
                 // 防抖到期帧(空闲不排帧:隐藏/无输入时 CPU 仍 0%)
                 ctx.request_repaint_after(DEBOUNCE);
             }
@@ -1270,14 +1269,10 @@ impl PaletteState {
         }
         self.pending_empty_clear = pending;
         if do_clear {
-            // IME 组合取消:预编辑清空后输入变空,但不是用户清空——恢复组合前
-            // 文本(通常正是回填的查询词),快照保留。
-            let restore_after_ime_cancel = if self.ime_cancel_pending {
-                self.ime_cancel_pending = false;
-                self.ime_base_text.take().filter(|s| !s.is_empty())
-            } else {
-                None
-            };
+            // 输入变空且仍有未提交的组合基线 = 组合取消 / 预编辑被删:
+            // 恢复组合前文本(通常正是回填的查询词),快照保留。判据绑定输入结果,
+            // 不依赖是否收到 Preedit("") 或空 Commit(输入法行为不一)。
+            let restore_after_ime_cancel = self.ime_base_text.take().filter(|s| !s.is_empty());
             if let Some(base) = restore_after_ime_cancel {
                 self.input = base;
                 self.session.on_input(&self.input, now);
@@ -1330,9 +1325,15 @@ impl PaletteState {
         if self.needs_focus {
             input_resp.request_focus();
             self.needs_focus = false;
-            if self.select_all_pending {
-                apply_select_all(&ctx, input_resp.id, &self.input);
+        }
+        // 全选与焦点解耦:视口隐藏不销毁、输入框可能跨隐藏持续持焦,
+        // request_focus 对已持焦控件不产生焦点变化;选区直接写 TextEditState,
+        // 每帧重试直到回读确认成功。
+        if self.select_all_pending {
+            if apply_select_all(&ctx, input_resp.id, &self.input) {
                 self.select_all_pending = false;
+            } else {
+                ctx.request_repaint();
             }
         }
 
@@ -1494,19 +1495,15 @@ impl PaletteState {
     /// 故记录组合前文本,取消时由空串复判处恢复。
     fn track_ime(&mut self, ui: &egui::Ui) {
         let input_before = self.input.clone();
-        let (composing, busy, started, committed, cancelled) = ui.input(|i| {
+        let (composing, busy, started, committed) = ui.input(|i| {
             let mut composing = self.ime_composing;
             let mut busy = false; // 本帧有 IME 事件(预编辑或提交)
             let mut started = false;
             let mut committed = false;
-            let mut cancelled = false;
             for ev in &i.events {
                 match ev {
                     egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                         if text.is_empty() {
-                            if composing {
-                                cancelled = true; // 预编辑被清空且尚无提交
-                            }
                             composing = false;
                         } else {
                             if !composing {
@@ -1517,33 +1514,23 @@ impl PaletteState {
                         busy = true;
                     }
                     egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                        let was_composing = composing;
                         composing = false;
                         busy = true;
-                        if text.is_empty() {
-                            // 部分集成用空 Commit 表示取消(见 egui `clear_preedit_text`);
-                            // 无活跃组合时 egui 会忽略它,这里也不立取消态。
-                            if was_composing {
-                                cancelled = true;
-                            }
-                        } else {
+                        if !text.is_empty() {
                             committed = true;
-                            cancelled = false;
                         }
+                        // 空 Commit = 取消:基线保留,输入变空时由空串复判恢复。
                     }
                     _ => {}
                 }
             }
-            (composing, busy, started, committed, cancelled)
+            (composing, busy, started, committed)
         });
         if started && self.ime_base_text.is_none() {
             self.ime_base_text = Some(input_before);
         }
         if committed {
             self.ime_base_text = None;
-            self.ime_cancel_pending = false;
-        } else if cancelled {
-            self.ime_cancel_pending = true;
         }
         self.ime_composing = composing;
         self.ime_busy = busy;
@@ -1602,14 +1589,22 @@ fn empty_clear_step(changed: bool, ime_busy: bool, empty: bool, pending: bool) -
 
 /// 把输入框文本设为全选(下一帧由 TextEdit 读取)。与完整窗口 ⌘F 同款机制;
 /// 供「5 分钟内回填上次查询」使用(直接打字即替换,Delete 即清空)。
-fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+/// 返回是否**回读确认**整段选区已写入;失败由调用方下一帧重试(不依赖焦点变化)。
+fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) -> bool {
     let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
-        return;
+        return false;
     };
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
     state.store(ctx, id);
+    let chars = text.chars().count();
+    egui::text_edit::TextEditState::load(ctx, id).is_some_and(|s| {
+        s.cursor.char_range().is_some_and(|r| {
+            let sorted = r.as_sorted_char_range();
+            sorted.start.0 == 0 && sorted.end.0 == chars
+        })
+    })
 }
 
 /// 空态滞后判定(纯逻辑;主药,`apply` 调用):响应 total=0 且输入仍在进行
@@ -2296,7 +2291,14 @@ mod tests {
         let id = egui::Id::unique("select-all-probe");
         egui::text_edit::TextEditState::default().store(&ctx, id);
 
-        apply_select_all(&ctx, id, "湖北报告");
+        assert!(
+            apply_select_all(&ctx, id, "湖北报告"),
+            "回读确认整段选区已写入"
+        );
+        assert!(
+            !apply_select_all(&ctx, egui::Id::unique("missing-state"), "x"),
+            "无状态时须返回 false 供调用方重试"
+        );
 
         let state = egui::text_edit::TextEditState::load(&ctx, id).expect("TextEditState 已存储");
         let range = state.cursor.char_range().expect("应设置选区");
@@ -2379,6 +2381,127 @@ mod tests {
             st.retained_query.as_ref().map(|(q, _)| q.as_str()),
             Some("湖"),
             "取消组合不得作废快照"
+        );
+    }
+
+    /// 热路径:隐藏走 orderOut、视口不销毁,egui 焦点按 id 保留;reset 不改焦点。
+    /// 此时 request_focus 作用于已持焦控件,回填仍须写入并保留整段选区。
+    #[test]
+    fn hot_reopen_with_focused_input_still_selects_all() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        let id = st.input_id_probe.expect("搜索框 id 已记录");
+        assert!(ctx.memory(|m| m.has_focus(id)), "隐藏前输入框持焦");
+
+        st.reset();
+        assert!(
+            ctx.memory(|m| m.has_focus(id)),
+            "reset 不改变 egui 焦点(视口未销毁)"
+        );
+        st.prepare_show(Instant::now());
+
+        probe_frame(&ctx, &mut st, vec![]);
+        let state = egui::text_edit::TextEditState::load(&ctx, id).expect("状态已存储");
+        let sorted = state
+            .cursor
+            .char_range()
+            .expect("首帧须写入整段选区")
+            .as_sorted_char_range();
+        assert_eq!((sorted.start.0, sorted.end.0), (0, 1), "首帧选区覆盖查询词");
+
+        probe_frame(&ctx, &mut st, vec![]);
+        let state = egui::text_edit::TextEditState::load(&ctx, id).expect("状态已存储");
+        let sorted = state
+            .cursor
+            .char_range()
+            .expect("次帧选区保留")
+            .as_sorted_char_range();
+        assert_eq!(
+            (sorted.start.0, sorted.end.0),
+            (0, 1),
+            "次帧选区仍覆盖查询词"
+        );
+    }
+
+    /// 焦点丢失/恢复不刷新驻留时刻(egui 仅在 text_changed 时置 changed)。
+    #[test]
+    fn focus_loss_and_regain_does_not_refresh_snapshot() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        let id = st.input_id_probe.expect("搜索框 id 已记录");
+        let at = st.retained_query.as_ref().expect("已记录").1;
+
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        probe_frame(&ctx, &mut st, vec![]);
+        ctx.memory_mut(|m| m.request_focus(id));
+        probe_frame(&ctx, &mut st, vec![]);
+
+        assert_eq!(
+            st.retained_query.as_ref().expect("快照仍在").1,
+            at,
+            "焦点变化不得刷新驻留时刻"
+        );
+    }
+
+    /// 输入法只发一次 Preedit 就结束(无 Preedit("")/Commit):用户退格删掉
+    /// 预编辑后输入变空,仍须恢复组合前查询(绑定输入结果,而非事件序列)。
+    #[test]
+    fn ime_preedit_then_backspace_restores_query() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        st.prepare_show(Instant::now());
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        assert_eq!(st.input, "湖");
+
+        probe_frame(&ctx, &mut st, vec![probe_preedit("hao")]);
+        assert_eq!(st.input, "hao");
+        let backspace = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // 组合态下整个预编辑是选区,一次退格即删除全部预编辑并让输入变空。
+        probe_frame(&ctx, &mut st, backspace());
+        assert_eq!(st.input, "湖", "输入变空须恢复组合前查询");
+        assert_eq!(
+            st.retained_query.as_ref().map(|(q, _)| q.as_str()),
+            Some("湖"),
+            "快照不得作废"
         );
     }
 

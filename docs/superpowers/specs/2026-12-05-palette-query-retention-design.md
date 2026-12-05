@@ -41,7 +41,7 @@
 
 | 事件 | 行为 |
 |---|---|
-| 用户输入变为非空 | 记录快照：查询词 + 时刻（仅用户编辑，回填/程序赋值不算） |
+| 用户输入变为非空 | 记录快照：查询词 + 时刻。「用户输入」的可验证判据 = 本帧 TextEdit 文本被**实际编辑**（egui `changed()`，仅键盘/粘贴/IME 上屏/辅助功能写入置位；程序赋值与焦点变化不置位——egui 仅在 `text_changed` 时 `mark_changed`） |
 | 用户清空输入 | 快照立即作废 |
 | 打开结果（↵ / ⌘↵ / 双击）、Esc、失焦、再按 ⌥Space、视口关闭请求 | 隐藏并清展示态；**快照保留** |
 | ⌥↵ 打开完整窗口 | 查询词转入完整窗口；悬浮条快照照常保留 |
@@ -98,7 +98,7 @@ if do_clear {
 }
 ```
 
-不放在输入变更块里直接判空：IME 过渡帧（`Preedit("")` 清组合）的瞬时空串会误清快照，`do_clear` 已经过 `empty_clear_step` 的过渡帧待决处理。回填走 `prepare_show`，不经此块（egui TextEdit 对调用方预置文本不产出 `changed()`；测试钉住这一点）。
+不放在输入变更块里直接判空：IME 过渡帧（`Preedit("")` 清组合）的瞬时空串会误清快照，`do_clear` 已经过 `empty_clear_step` 的过渡帧待决处理。回填走 `prepare_show`，不经此块；egui 只在 `text_changed` 时置 `changed()`，调用方预置文本与焦点变化都不置位——两条前提各有单测钉住（`prepare_show_does_not_refresh_snapshot_time`、`focus_loss_and_regain_does_not_refresh_snapshot`）。
 
 ### 4.3 唤起时回填（`PaletteState::prepare_show`）
 
@@ -120,29 +120,39 @@ pub fn prepare_show(&mut self, now: Instant) {
 
 ### 4.4 全选
 
-`palette.rs` 的 `needs_focus` 块（约 1257 行）在 `request_focus` 后调用纯辅助函数（与 `results.rs:961-976` 的完整窗口 ⌘F 同一机制）：
+全选**不依赖焦点变化**，每帧在待决期间写入并回读校验（与 `results.rs:961-976` 的完整窗口 ⌘F 同一机制，但多了确认与重试）：
 
 ```rust
-fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+/// 返回是否回读确认整段选区已写入;失败由调用方下一帧重试。
+fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) -> bool {
     let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
-        return;
+        return false;
     };
-    state
-        .cursor
+    state.cursor
         .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
     state.store(ctx, id);
+    let chars = text.chars().count();
+    egui::text_edit::TextEditState::load(ctx, id).is_some_and(|s| {
+        s.cursor.char_range().is_some_and(|r| {
+            let sorted = r.as_sorted_char_range();
+            sorted.start.0 == 0 && sorted.end.0 == chars
+        })
+    })
 }
 ```
 
-调用点：
+调用点与 `needs_focus` 解耦（约 1300 行）：
 
 ```rust
 if self.needs_focus {
     input_resp.request_focus();
     self.needs_focus = false;
-    if self.select_all_pending {
-        apply_select_all(&ctx, input_resp.id, &self.input);
+}
+if self.select_all_pending {
+    if apply_select_all(&ctx, input_resp.id, &self.input) {
         self.select_all_pending = false;
+    } else {
+        ctx.request_repaint(); // 状态未就绪:下一帧重试
     }
 }
 ```
@@ -157,10 +167,10 @@ if self.needs_focus {
 ## 5. 边界与风险
 
 - **回填重查 0 命中**：显示「无匹配项」空态，不是空白输入态；属正确行为。
-- **首帧全选时序**：焦点与选择状态跨两帧完成（与完整窗口 ⌘F 一致）；慢速实机验证不可省。
+- **热路径全选**：隐藏走 `orderOut`、视口不销毁，egui 焦点按 id 保留，输入框常跨隐藏持续持焦；此时 `request_focus` 作用于已持焦控件，不产生焦点变化。因此全选写入与焦点解耦：每帧直接写 `TextEditState` 并回读确认，失败下一帧重试。单测 `hot_reopen_with_focused_input_still_selects_all` 显式构造「隐藏前持焦 → reset → 回填」并断言首帧/次帧选区均为整段。
 - **隐藏态内存**：只多驻留一个查询词 String，可忽略；不驻留结果列表。
 - **不区分隐藏方式**：Esc 也回填，与 Alfred 一致；输入已全选，误开时一次打字或删除即可覆盖，不改 Esc 的关闭语义。
-- **IME 组合取消**：回填文本处于全选态，egui 在组合开始时删除选区并插入预编辑（`clear_preedit_text`）。若用户取消组合（`Preedit("")` 或空 `Commit`），必须恢复组合前文本并重新全选，且**不得**把这次空串当成用户清空去作废快照——否则「回填后打拼音、按 Esc 取消」会静默丢掉查询词。实现见 `track_ime` 的 `ime_base_text` / `ime_cancel_pending` 与空串复判分支。
+- **IME 组合取消**：回填文本处于全选态，egui 在组合开始时删除选区并插入预编辑（`clear_preedit_text`）。只要组合尚未提交而输入变空，就恢复组合前文本并重新全选，且**不得**把这次空串当成用户清空去作废快照。判据绑定输入结果（`ime_base_text` 存在 + 输入变空），不依赖是否收到 `Preedit("")` 或空 `Commit`——输入法可能只发一次非空 `Preedit` 就结束。两条单测分别覆盖显式取消与「单 Preedit + 退格」。
 - **完整窗口与悬浮条共用查询词**：本期不做联动；⌥↵ 传入完整窗口后，悬浮条快照仍是同一词。
 
 ## 6. 测试与验收
@@ -173,6 +183,9 @@ headless 单测（`palette.rs` tests，复用 `probe_frame`）：
 4. 隐藏等价路径 `reset()` 后快照仍在；
 5. 回填不刷新时间戳：回填后 `retained_query` 时刻不变。
 6. IME 组合取消：回填文本全选后开始拼音再取消，恢复组合前文本并保留快照（Preedit 链 headless 复现）。
+7. IME 单 Preedit：只发一次 `Preedit` 后退格删掉预编辑，输入变空仍恢复组合前查询。
+8. 热路径全选：输入框跨隐藏持续持焦时，首帧/次帧选区均为整段。
+9. 焦点丢失/恢复：不刷新驻留时刻。
 
 突变验证：把窗口比较改为反向、或删掉记录/清除逻辑，对应测试必须变红。
 

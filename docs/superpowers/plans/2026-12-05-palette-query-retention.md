@@ -427,14 +427,22 @@ Expected: 编译失败，错误包含 `no field 'input_id_probe'` 或 `cannot fi
 ```rust
 /// 把输入框文本设为全选(下一帧由 TextEdit 读取)。与完整窗口 ⌘F 同款机制;
 /// 供「5 分钟内回填上次查询」使用(直接打字即替换,Delete 即清空)。
-fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+/// 返回是否**回读确认**整段选区已写入;失败由调用方下一帧重试(不依赖焦点变化)。
+fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) -> bool {
     let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
-        return;
+        return false;
     };
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
     state.store(ctx, id);
+    let chars = text.chars().count();
+    egui::text_edit::TextEditState::load(ctx, id).is_some_and(|s| {
+        s.cursor.char_range().is_some_and(|r| {
+            let sorted = r.as_sorted_char_range();
+            sorted.start.0 == 0 && sorted.end.0 == chars
+        })
+    })
 }
 ```
 
@@ -447,15 +455,21 @@ fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
         }
 ```
 
-3e. 把 `needs_focus` 块（`palette.rs:1257-1260`）改为：
+3e. 把 `needs_focus` 块与全选解耦（`palette.rs:1257` 附近）改为：
 
 ```rust
         if self.needs_focus {
             input_resp.request_focus();
             self.needs_focus = false;
-            if self.select_all_pending {
-                apply_select_all(&ctx, input_resp.id, &self.input);
+        }
+        // 全选与焦点解耦:视口隐藏不销毁、输入框可能跨隐藏持续持焦,
+        // request_focus 对已持焦控件不产生焦点变化;选区直接写 TextEditState,
+        // 每帧重试直到回读确认成功。
+        if self.select_all_pending {
+            if apply_select_all(&ctx, input_resp.id, &self.input) {
                 self.select_all_pending = false;
+            } else {
+                ctx.request_repaint();
             }
         }
 ```
@@ -472,7 +486,7 @@ Expected: `1 passed`。
 
 - [ ] **Step 5: 突变验证**
 
-删除 3e 中的 `apply_select_all(&ctx, input_resp.id, &self.input);` → `restored_query_is_fully_selected_on_first_frame` 必须失败（辅助函数单测仍绿）；恢复。把 `set_char_range(Some(...select_all_str(text)))` 改成 `set_char_range(None)` → 两条测试都必须失败；恢复。
+删除 3e 中的 `apply_select_all(&ctx, input_resp.id, &self.input);` → `restored_query_is_fully_selected_on_first_frame` 与热路径测试必须失败（辅助函数单测仍绿）；恢复。把 `set_char_range(Some(...select_all_str(text)))` 改成 `set_char_range(None)` → 三条测试都必须失败；恢复。
 
 ---
 
@@ -504,19 +518,53 @@ Run: `bash scripts/bundle.sh`
 启动 `release/macEverything.app`，逐项确认：
 
 1. 搜索一个词（如 `report`）→ 双击结果打开 → 悬浮条隐藏 → ⌥Space：查询词回填且**全选**（直接打字替换、Delete 清空、点击输入框后光标落在点击处）；
-2. Esc 关闭 → 5 分钟内再 ⌥Space：同样回填并全选；点击外部关闭同样；
+2. **不重启 App**、直接 Esc / 点击外部隐藏再 ⌥Space（热路径）：同样回填并全选，直接打字必须替换整词；
 3. 清空输入后关闭再开 → 空白；
-4. 超时路径：临时把 `QUERY_RETENTION` 改为 `Duration::from_secs(5)`，重新 `cargo build --release` + `bash scripts/bundle.sh`，等 6 秒后 ⌥Space → 空白；改回 `300` 并重新出包；
-5. 回填后结果列表能正常刷新（输入后结果 2–4ms + 防抖内出现，无空白卡死）。
+4. 中文输入法：回填后开始拼音 → 按 Esc 取消组合 → 查询词恢复且仍全选；再关闭重开仍保留；
+5. 超时路径：临时把 `QUERY_RETENTION` 改为 `Duration::from_secs(5)`，重新 `cargo build --release` + `bash scripts/bundle.sh`，等 6 秒后 ⌥Space → 空白；改回 `300` 并重新出包；
+6. 回填后结果列表能正常刷新（输入后结果 2–4ms + 防抖内出现，无空白卡死）。
 
 - [ ] **Step 4: 汇报**
 
-汇总：测试数量与结果、三门禁输出、实机 5 项结果。**等待用户决定是否提交。**
+汇总：测试数量与结果、三门禁输出、实机 6 项结果。**等待用户决定是否提交。**
+
+---
+
+## Task 5: 评审加固（热路径全选、IME 单 Preedit、焦点不刷新）
+
+**Files:**
+- Modify: `crates/app/src/ui/palette.rs`（`apply_select_all`、调用点、`track_ime`、空串复判）
+- Test: `crates/app/src/ui/palette.rs`（`mod tests` 内新增）
+- Modify: `docs/superpowers/specs/2026-12-05-palette-query-retention-design.md`（§3/§4.2/§4.4/§5/§6）
+
+- [x] **Step 1: 热路径与焦点测试**
+
+新增 `hot_reopen_with_focused_input_still_selects_all`（隐藏前断言输入框持焦 → `reset` 后焦点仍在 → `prepare_show` → 首帧/次帧选区均为整段）与 `focus_loss_and_regain_does_not_refresh_snapshot`（`surrender_focus`/`request_focus` 后快照时刻不变）。两者在旧实现上即通过，用于反驳「热路径全选失效」的评审主张。
+
+- [x] **Step 2: 全选读回校验与重试**
+
+`apply_select_all` 改为返回 `bool`：写入选区后重新 `load` 校验 `0..chars`；失败由调用方下一帧重试。调用点从 `needs_focus` 块中拆出，`select_all_pending` 每帧处理直到确认成功。
+
+- [x] **Step 3: IME 单 Preedit 加固**
+
+移除 `ime_cancel_pending`；`track_ime` 只在组合开始时保存 `ime_base_text`、提交时清除。空串复判的恢复条件改为「基线存在且输入变空」，不再依赖 `Preedit("")` / 空 `Commit` 事件。输入变更块中仅当 `!ime_composing` 才清除基线（组合中的退格不算新输入）。
+
+- [x] **Step 4: 单 Preedit 回归测试**
+
+新增 `ime_preedit_then_backspace_restores_query`：只发一次 `Preedit("hao")`，组合态下一次退格删除整个预编辑使输入变空，断言恢复「湖」且快照未作废。突变：恢复分支改 `None` → 测试红。
+
+- [x] **Step 5: 文档对齐**
+
+设计文档 §3 定义「用户输入」的可验证判据（egui `changed()` 仅 `text_changed` 置位）；§4.4 改为与焦点解耦的读回/重试；§5 补热路径与 IME 单 Preedit；§6 补 3 条测试；本计划同步 Task 3 与自检结论。
+
+- [x] **Step 6: 三门禁**
+
+`cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` 全绿（app 663 passed）。
 
 ---
 
 ## 自检结论
 
-- 规格 §3 的每条行为都有对应任务：记录/作废（Task 1）、回填/超时/时钟（Task 2）、全选（Task 3）、文档与验收（Task 4）。
+- 规格 §3 的每条行为都有对应任务：记录/作废（Task 1）、回填/超时/时钟（Task 2）、全选（Task 3）、文档与验收（Task 4）、评审加固（Task 5：热路径全选、IME 单 Preedit、焦点不刷新）。
 - 无占位符；所有代码、命令、期望输出均已给出。
-- 类型/命名前后一致：`retained_query`、`select_all_pending`、`prepare_show`、`apply_select_all`、`QUERY_RETENTION`、`input_id_probe`。
+- 类型/命名前后一致：`retained_query`、`select_all_pending`、`prepare_show`、`apply_select_all`、`QUERY_RETENTION`、`input_id_probe`、`ime_base_text`。
