@@ -47,6 +47,9 @@ use protocol::HitEntry;
 
 /// 防抖窗口(tech「查询会话」:60ms)。
 pub const DEBOUNCE: Duration = Duration::from_millis(60);
+/// 查询词驻留窗口:距最后一次用户输入。(Alfred「Show latest query if within
+/// 5 minutes」同款;硬编码,不做设置项。)
+const QUERY_RETENTION: Duration = Duration::from_secs(300);
 /// 高度过渡时长(ms;PoC-6 定案取值,visual.md §6.4「建议 120ms」)。
 const H_ANIM_MS: u64 = 120;
 /// 过渡期排帧节流(≈120Hz)。未节流的实测值 ≈1250–1400 帧/秒(PoC-6 附加发现,
@@ -347,6 +350,9 @@ pub struct PaletteState {
     /// 测试探针:最近一帧搜索行关键矩形(headless 越界断言用;生产不编译)。
     #[cfg(test)]
     search_probe: Option<SearchRowProbe>,
+    /// 测试探针:最近一帧搜索框的 egui id(回填全选的端到端断言用;生产不编译)。
+    #[cfg(test)]
+    input_id_probe: Option<egui::Id>,
     /// 已下发的**窗口**高度(`send_h` 记账 = 面板高 + `MASCOT_STRIP`;探针与测试读它)。
     last_h: Option<f32>,
     /// 面板高过渡:当前绘制高(面板高单位,含内边距与描边;窗口另加形象条)。
@@ -382,6 +388,10 @@ pub struct PaletteState {
     /// 空串清空待决:IME 过渡帧(Preedit("") 清组合)的空串不是用户清空,
     /// 推迟到非过渡帧复判——预编辑帧不得清结果区(2026-10-16 抖动根因)。
     pending_empty_clear: bool,
+    /// 上次非空查询及记录时刻(5 分钟窗口)。用户清空输入即作废。
+    retained_query: Option<(String, Instant)>,
+    /// 回填后待执行的全选(首帧聚焦时写 TextEditState)。
+    select_all_pending: bool,
 }
 
 impl PaletteState {
@@ -467,6 +477,8 @@ impl PaletteState {
             panel_w: PANEL_W,
             #[cfg(test)]
             search_probe: None,
+            #[cfg(test)]
+            input_id_probe: None,
             last_h: None,
             anim_h: INITIAL_H,
             h_anim: None,
@@ -481,6 +493,8 @@ impl PaletteState {
             show_at: None,
             query_sent: None,
             pending_empty_clear: false,
+            retained_query: None,
+            select_all_pending: false,
         }
     }
 
@@ -519,7 +533,30 @@ impl PaletteState {
         self.panel_w = w.clamp(PANEL_MIN_W, PANEL_W);
     }
 
-    /// 每次唤起/隐藏后复位(product §1:重复唤起居输入清空,每次都是全新查询)。
+    /// 唤起时的状态准备:清展示态,并在 5 分钟窗口内回填上次查询(全选)。
+    /// 窗口自最后一次用户输入起算;回填本身不刷新时刻。
+    pub fn prepare_show(&mut self, now: Instant) {
+        self.reset();
+        let Some((query, at)) = self.retained_query.clone() else {
+            return;
+        };
+        if now.saturating_duration_since(at) > QUERY_RETENTION {
+            self.retained_query = None;
+            log::info!(
+                "查询词驻留已超时(>{}s),按空白唤起",
+                QUERY_RETENTION.as_secs()
+            );
+            return;
+        }
+        self.input = query;
+        // 正常防抖重查:索引是最新的,结果按当前磁盘状态刷新。
+        self.session.on_input(&self.input, now);
+        self.select_all_pending = true;
+        log::info!("回填上次查询(5 分钟内):{:?}", self.input);
+    }
+
+    /// 每次唤起/隐藏后复位展示态;驻留快照(`retained_query`)不清——
+    /// 5 分钟内的回填由 [`prepare_show`](Self::prepare_show) 决定。
     pub fn reset(&mut self) {
         self.input.clear();
         self.session.on_input("", Instant::now()); // Idle + 作废在途响应
@@ -553,6 +590,7 @@ impl PaletteState {
         self.last_input_at = None;
         self.pending_empty = false;
         self.pending_empty_clear = false;
+        self.select_all_pending = false;
     }
 
     /// 下发窗口高并记账(去重由调用点按策略判边沿;`h_resizes` 供证据与测试)。
@@ -1167,6 +1205,10 @@ impl PaletteState {
             .draw(ui, &self.session.state, typing, panel_origin, panel_w, t);
 
         let input_resp = frame.inner;
+        #[cfg(test)]
+        {
+            self.input_id_probe = Some(input_resp.id);
+        }
         // 组合中的预编辑文本不触发查询(IME 未上屏;提交/取消帧 composing 已复位,
         // 照常按最终文本查询)。实机(2026-11-05):中文输入法输入 ASCII 时首帧有
         // Preedit 事件置 composing=true,后续字符作为普通文本上屏且没有 Commit
@@ -1190,6 +1232,8 @@ impl PaletteState {
             self.last_input_at = Some(now); // 空态滞后起算(见 EMPTY_HOLD)
             self.session.on_input(&self.input, now);
             if !self.input.is_empty() {
+                // 驻留快照:只记用户真实上屏的非空查询(回填/程序赋值不经此块)。
+                self.retained_query = Some((self.input.clone(), now));
                 // 防抖到期帧(空闲不排帧:隐藏/无输入时 CPU 仍 0%)
                 ctx.request_repaint_after(DEBOUNCE);
             }
@@ -1215,6 +1259,7 @@ impl PaletteState {
         }
         self.pending_empty_clear = pending;
         if do_clear {
+            self.retained_query = None;
             self.results.clear();
             self.total = 0;
             self.selected = 0;
@@ -1257,6 +1302,10 @@ impl PaletteState {
         if self.needs_focus {
             input_resp.request_focus();
             self.needs_focus = false;
+            if self.select_all_pending {
+                apply_select_all(&ctx, input_resp.id, &self.input);
+                self.select_all_pending = false;
+            }
         }
 
         // —— 键位动作(在 TextEdit 处理完本帧事件之后:⌥↵ 取到最新输入词)——
@@ -1483,6 +1532,18 @@ fn empty_clear_step(changed: bool, ime_busy: bool, empty: bool, pending: bool) -
     } else {
         (false, pending)
     }
+}
+
+/// 把输入框文本设为全选(下一帧由 TextEdit 读取)。与完整窗口 ⌘F 同款机制;
+/// 供「5 分钟内回填上次查询」使用(直接打字即替换,Delete 即清空)。
+fn apply_select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) else {
+        return;
+    };
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+    state.store(ctx, id);
 }
 
 /// 空态滞后判定(纯逻辑;主药,`apply` 调用):响应 total=0 且输入仍在进行
@@ -2012,6 +2073,203 @@ fn elide_middle(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 非空查询被记录为快照;退格清空后立即作废(product:用户主动清空 = 放弃)。
+    #[test]
+    fn query_snapshot_records_non_empty_and_clears_on_empty() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        // 预热两帧:首帧 request_focus,次帧起输入框持焦(IME 事件才归它)。
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        assert_eq!(st.input, "湖");
+        assert_eq!(
+            st.retained_query.as_ref().map(|(q, _)| q.as_str()),
+            Some("湖"),
+            "非空输入须记录快照"
+        );
+
+        probe_frame(
+            &ctx,
+            &mut st,
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(st.input.is_empty(), "退格清空");
+        assert!(st.retained_query.is_none(), "清空输入须立即作废快照");
+    }
+
+    /// 隐藏路径共用的 `reset()` 只清展示态,不清驻留快照(所有关闭方式都保留)。
+    #[test]
+    fn reset_preserves_retained_query_but_clears_display() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+
+        let at = st.retained_query.as_ref().expect("已记录").1;
+        st.reset();
+        assert!(st.input.is_empty(), "reset 清空展示态");
+        assert_eq!(
+            st.retained_query.as_ref().map(|(q, _)| q.as_str()),
+            Some("湖"),
+            "reset 不清快照"
+        );
+        assert_eq!(st.retained_query.as_ref().unwrap().1, at, "快照时刻不变");
+    }
+
+    /// 5 分钟内唤起:回填查询词、置全选待决、重新发起查询。
+    #[test]
+    fn prepare_show_restores_within_five_minutes_and_requeries() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        let at = st.retained_query.as_ref().expect("已记录").1;
+
+        st.prepare_show(at + Duration::from_secs(60));
+        assert_eq!(st.input, "湖", "5 分钟内须回填");
+        assert!(st.select_all_pending, "回填须置全选待决");
+
+        let fire = st
+            .session
+            .pending_at(at + Duration::from_secs(60) + DEBOUNCE)
+            .expect("回填后须重新发起查询");
+        assert_eq!(fire.query, "湖");
+    }
+
+    /// 超过 5 分钟:快照作废、空白唤起、不发查询。
+    #[test]
+    fn prepare_show_discards_after_five_minutes() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        let at = st.retained_query.as_ref().expect("已记录").1;
+
+        st.prepare_show(at + QUERY_RETENTION + Duration::from_secs(1));
+        assert!(st.input.is_empty(), "超窗须空白唤起");
+        assert!(st.retained_query.is_none(), "超窗快照作废");
+        assert!(
+            st.session.pending_at(Instant::now() + DEBOUNCE).is_none(),
+            "超窗不得发查询"
+        );
+    }
+
+    /// 回填本身不刷新快照时刻(窗口自最后一次用户输入起算,Alfred 同款)。
+    #[test]
+    fn prepare_show_does_not_refresh_snapshot_time() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        let at = st.retained_query.as_ref().expect("已记录").1;
+
+        st.prepare_show(at + Duration::from_secs(120));
+        assert_eq!(st.input, "湖");
+        // 回填后的首帧:egui 对调用方预置文本不得产出 changed(),否则会当作
+        // 新输入刷新时刻;此帧同时钉住该前提。
+        probe_frame(&ctx, &mut st, vec![]);
+        assert_eq!(
+            st.retained_query.as_ref().unwrap().1,
+            at,
+            "回填不延长 5 分钟窗口"
+        );
+    }
+
+    /// 辅助函数把 TextEdit 选区设为全文(与完整窗口 ⌘F 同机制)。
+    #[test]
+    fn apply_select_all_sets_full_char_range() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("select-all-probe");
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+
+        apply_select_all(&ctx, id, "湖北报告");
+
+        let state = egui::text_edit::TextEditState::load(&ctx, id).expect("TextEditState 已存储");
+        let range = state.cursor.char_range().expect("应设置选区");
+        let sorted = range.as_sorted_char_range();
+        assert_eq!(
+            (sorted.start.0, sorted.end.0),
+            (0, 4),
+            "选区须覆盖整个查询词"
+        );
+    }
+
+    /// 端到端:回填后首帧把输入框文本全选(id 取自绘制帧)。
+    #[test]
+    fn restored_query_is_fully_selected_on_first_frame() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+
+        st.prepare_show(Instant::now());
+        assert_eq!(st.input, "湖");
+        assert!(st.select_all_pending);
+
+        probe_frame(&ctx, &mut st, vec![]);
+        assert!(!st.select_all_pending, "首帧消费全选待决");
+        let id = st.input_id_probe.expect("搜索框 id 已记录");
+        let state = egui::text_edit::TextEditState::load(&ctx, id).expect("TextEditState 已存储");
+        let range = state.cursor.char_range().expect("回填后应全选");
+        let sorted = range.as_sorted_char_range();
+        assert_eq!((sorted.start.0, sorted.end.0), (0, 1), "全选覆盖整个查询词");
+    }
 
     #[test]
     fn elide_middle_keeps_head_and_tail() {

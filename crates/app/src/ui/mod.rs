@@ -369,7 +369,7 @@ fn lock_shared(shared: &Arc<Mutex<Shared>>) -> std::sync::MutexGuard<'_, Shared>
 /// 悬浮条隐藏的状态部分(不含命令下发;调用方可持锁调用)。
 fn hide_palette_state(s: &mut Shared) {
     s.palette_visible = false;
-    s.palette.reset(); // 隐藏后清空输入(product §1)
+    s.palette.reset(); // 清输入展示态;驻留快照保留(回填见 prepare_show)
 }
 
 /// 下发悬浮条隐藏命令(egui 命令 → winit `orderOut`;视口与窗口保留,不销毁)。
@@ -405,11 +405,10 @@ fn palette_show(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) -> bool {
             let detected = theme::current_theme();
             {
                 let mut s = lock_shared(shared);
-                // 先按屏幕回填宽(窄屏收窄),再 reset——reset 内的 send_h 须带新宽。
-                // 已知一帧观感:平台 resize 与 UI 宽度跨帧收敛,唤起首帧可能先画
-                // 上一会话宽度的旧内容,下一帧即收敛;不做平台拆分(2026-10-17 review)。
+                // 先按屏幕回填宽(窄屏收窄),再 prepare_show——其内 reset 的
+                // send_h 须带新宽;5 分钟内的上次查询在此回填并全选。
                 s.palette.set_panel_width(w as f32);
-                s.palette.reset(); // 每次唤起都是全新查询(product §1)
+                s.palette.prepare_show(std::time::Instant::now());
                 s.palette.on_shown(std::time::Instant::now()); // 首帧计时起点(诊断)
                 s.palette_visible = true;
                 s.theme.check_now_with(ctx, detected); // 隐藏期切过外观:亮起立即补查
