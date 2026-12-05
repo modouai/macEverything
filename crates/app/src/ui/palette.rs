@@ -2463,6 +2463,43 @@ mod tests {
         );
     }
 
+    /// 回填后继续打拼音并上屏:预编辑替换全选词,Commit 后以新词查询。
+    #[test]
+    fn pinyin_commit_after_restore_replaces_query() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![probe_commit("湖")]);
+        st.prepare_show(Instant::now());
+        probe_frame(&ctx, &mut st, vec![]);
+        probe_frame(&ctx, &mut st, vec![]);
+        assert_eq!(st.input, "湖");
+
+        probe_frame(&ctx, &mut st, vec![probe_preedit("hao")]);
+        assert_eq!(st.input, "hao", "预编辑替换全选词");
+        probe_frame(&ctx, &mut st, vec![probe_commit("好")]);
+        assert_eq!(st.input, "好", "上屏后输入为新词");
+        assert_eq!(
+            st.retained_query.as_ref().map(|(q, _)| q.as_str()),
+            Some("好"),
+            "上屏新词须更新快照"
+        );
+        let now = Instant::now();
+        let fire = st
+            .session
+            .pending_at(now + DEBOUNCE)
+            .expect("新词须发起查询");
+        assert_eq!(fire.query, "好");
+    }
+
     /// 输入法只发一次 Preedit 就结束(无 Preedit("")/Commit):用户退格删掉
     /// 预编辑后输入变空,仍须恢复组合前查询(绑定输入结果,而非事件序列)。
     #[test]
