@@ -175,7 +175,7 @@ App 需要与 CLI 同款协议与客户端行为(连接 / 按需 stat / 离线�
 load_mmap 校验 → Shared 视图(立即可查)→ 建 dir_map → 清未挂载卷
   → [会话标记在 / 水位为 0 → 后台全量重扫(degraded)]
   → 建流(since = last_event_id)→ 重放(状态「补齐中」)
-  → HistoryDone → 追平(状态「就绪」)+ 落盘一次
+  → HistoryDone → 追平(状态「就绪」)→ 有未落盘变更(dirty > 0)则落盘一次
 ```
 
 ### 首扫(无/损坏索引)

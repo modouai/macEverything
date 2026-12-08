@@ -1850,10 +1850,10 @@ fn consume_events(
                             continue; // 已转 degraded(后台重扫),完成后自行置 READY
                         }
                         state.set_state(state::READY);
-                        // 重放没有改动任何条目(dirty=0):盘上索引即当前状态,整包
-                        // 重写只是白写(旧行为每次启动写 ~300MB)。把空账本收敛回
-                        // Shared,后续真实变更再合并;水位不前进是安全的——内容
-                        // 未变,下次启动从旧水位重放幂等。
+                        // 重放没有改动任何条目(dirty=0):整包重写纯属白写(旧行为
+                        // 每次启动写 ~300MB)。把空账本收敛回 Shared,后续真实变更
+                        // 再合并;跳过落盘不会丢数据——水位恒 ≤ 内容,内容未变故
+                        // 重放幂等,收尾与崩溃路径各有兜底(最坏多一次重放)。
                         if state.dirty.load(Ordering::Relaxed) != 0 {
                             flush(&state, &paths);
                         } else {
