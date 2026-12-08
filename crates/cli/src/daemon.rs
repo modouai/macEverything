@@ -3096,6 +3096,7 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
     if let Err(e) = session::begin(&paths) {
         log::warn!("写入会话标记失败({e}):异常退出后将无法识别,恢复退化为重放");
     }
+    shutdown::install_terminate_handlers();
     let state = Arc::new(EngineState::new());
     // 接受连接前完成配置读取/迁移：查询与偏好写都依赖 cfg，不能把 None/旧值
     // 暴露给冷启动窗口，也不能让 HiddenSet/reset 在迁移赋值前落地。
@@ -3110,6 +3111,8 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
             }
         });
     }
+    // 终止信号监视线程:信号到达后走与 Stop 请求相同的收尾序列再退出。
+    shutdown::spawn_terminate_watcher(state.clone(), paths.clone());
     // 不在 stopping 时 break:Stop 的最终落盘在连接线程里同步进行,主循环若因
     // 探测连接恰好到达而 break → serve 返回 → 进程退出会截断 persist_final
     // (索引落盘丢失、Stop 应答写不出去)。退出统一由**处理 Stop 的线程**在

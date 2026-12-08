@@ -188,6 +188,12 @@ fn stop_by_cli(inst: &Instance, child: &mut Child) -> std::process::ExitStatus {
     wait_exit(child, Duration::from_secs(5))
 }
 
+/// 经 SIGTERM 停止,返回 daemon 的退出状态。
+fn stop_by_sigterm(_inst: &Instance, child: &mut Child) -> std::process::ExitStatus {
+    kill(child.id(), libc::SIGTERM);
+    wait_exit(child, Duration::from_secs(5))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -270,4 +276,35 @@ fn zero_watermark_index_rescans_on_start() {
         "水位 0 的索引应触发全量重扫(built_at 应不早于 {since},实际 {built_at})"
     );
     stop_by_cli(&inst, &mut child);
+}
+
+/// SIGTERM = stop:最终落盘后退出,会话标记与 socket 消失,停止前的变更已落盘。
+/// 突变「serve 不注册处理器」→ 进程被信号终止,首条断言红。
+#[test]
+#[ignore]
+fn sigterm_persists_then_clears_marker() {
+    let inst = Instance::new();
+    let mut child = inst.start();
+    inst.wait_ready(Duration::from_secs(30));
+    std::fs::write(inst.tree.path().join("docs").join("信号探针.txt"), b"").unwrap();
+    inst.wait_found("信号探针", Duration::from_secs(10));
+    assert!(inst.marker().exists(), "运行期间会话标记应存在");
+
+    let status = stop_by_sigterm(&inst, &mut child);
+
+    assert!(
+        status.success(),
+        "SIGTERM 后应以退出码 0 退出,实际 {status}"
+    );
+    assert!(!inst.marker().exists(), "最终落盘成功后会话标记应删除");
+    assert!(
+        !inst.data.path().join("daemon.sock").exists(),
+        "退出前应删除 socket"
+    );
+    let q = inst.cli(&["query", "--json", "信号探针"]);
+    assert_eq!(
+        q["total"].as_u64(),
+        Some(1),
+        "停止前的变更应已落盘,离线可查"
+    );
 }
