@@ -24,7 +24,7 @@
 - 星标用 painter 绘制（五角星拆 5 个三角 + 中心五边形），不依赖字体里是否有对应字形。
 - 文案（620 宽内可完整显示）：
   - 中文：「如果 macEverything 帮到了你，请点个 Star 支持我们」
-  - English："If macEverything helps you, a Star goes a long way."
+  - English："If macEverything helped you, a Star means a lot."
 - 按钮：「去点 Star」/ "Star on GitHub"。
 
 ## 3. 实现
@@ -36,7 +36,7 @@
 | token | 浅色 | 深色 | 用途 |
 |---|---|---|---|
 | `star_banner_fill` | `0xFFF4E2FF` | `0xF5A6231F` | 强调卡底 |
-| `star_border` | `0xF5A6234DFF` | `0xF5A62352FF` | 强调卡 1px 描边 |
+| `star_border` | `0xF5A6234D` | `0xF5A62352` | 强调卡 1px 描边 |
 | `star_icon` | `0xF5A623FF` | `0xF5A623FF` | 星标 |
 
 调色板对账测试（`settings_palette_matches_spec_table`）同步加入这三行。

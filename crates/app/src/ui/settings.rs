@@ -1868,6 +1868,7 @@ fn apply_open_star_page() {
 }
 
 /// 保存面板助手开关：立即落共享态并写盘；失败仅内联留痕，不回退开关。
+///
 /// 仿 `apply_auto_check`：共享锁只取快照/落地，`store::save` 在锁外；
 /// 授权状态（徽标/按钮）每帧经 [`SettingsData::from_state`] 实时读取，
 /// 授权完成后回到设置页即自动消失。

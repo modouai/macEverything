@@ -608,7 +608,7 @@ fn draw_index_page(
     draw_index_group(ui, full_w, data, palette, extra_h, actions);
 }
 
-/// 关于页：版本行 + 自动检查更新。
+/// 关于页：版本行 + 自动检查更新 + GitHub 标星引导卡。
 fn draw_about_page(
     ui: &mut egui::Ui,
     full_w: f32,
@@ -656,7 +656,7 @@ fn draw_star_hint(
     let star_center = egui::pos2(card.left() + PAD_X + STAR / 2.0, card.center().y);
     draw_star_icon(ui, star_center, STAR, palette.star_icon);
 
-    // 右侧：「去点 Star」按钮 + ×；先量按钮宽度再排文案区。
+    // 右侧：「去点 Star」按钮；先量按钮宽度再排文案区。
     let button_label = i18n::s().about_star_button;
     let button_w = text_width(ui, button_label, ADD_BUTTON_FONT) + 2.0 * ADD_BUTTON_PAD_X;
     let button_rect = egui::Rect::from_min_size(
@@ -695,10 +695,12 @@ fn draw_star_hint(
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    // 静息=窗口底（暖色卡上保持干净）；hover/按下用控件底的不同强度，
+    // 浅色纯白下 gamma_multiply 会饱和，改用半透明底色才能看见状态差。
     let button_fill = if button.is_pointer_button_down_on() {
-        palette.window_fill.gamma_multiply(0.92)
+        palette.control_fill.gamma_multiply(1.6)
     } else if button.hovered() {
-        palette.window_fill.gamma_multiply(1.05)
+        palette.control_fill
     } else {
         palette.window_fill
     };
@@ -3184,6 +3186,28 @@ mod tests {
             labels.contains(&i18n::s().about_star_button),
             "默认应显示「去点 Star」按钮"
         );
+    }
+
+    /// 标星按钮：绘制且点击 → OpenStarPage（中英两语言）。
+    /// 突变「点击不 push OpenStarPage」→ 本测红。
+    #[test]
+    fn about_star_button_click_emits_open_star_page() {
+        for lang in [i18n::Lang::ZhHans, i18n::Lang::En] {
+            i18n::with_lang(lang, || {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(egui::Visuals::dark());
+                let data = with_tab(layout_test_data(), SettingsTab::About);
+                let (out, _) = run_frame_sized(&ctx, &data, Vec::new(), TALL_TEST_H);
+                // 按钮文字在按钮矩形内居中，文本中心即点击点。
+                let pos = text_center(find_text(&all_texts(&out), i18n::s().about_star_button));
+                let output = click_at_sized(&ctx, &data, pos, TALL_TEST_H);
+                assert_eq!(
+                    output.actions,
+                    vec![SettingsAction::OpenStarPage],
+                    "{lang:?} 标星按钮点击须请求打开仓库页"
+                );
+            });
+        }
     }
 
     #[test]

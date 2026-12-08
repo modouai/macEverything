@@ -41,7 +41,7 @@
 - [ ] `draw_star_hint`：`ui.add_space(GROUP_GAP)` → 分配 `(full_w, 56)` → 卡片矩形（左 + CONTENT_PAD.1、宽减 2×CONTENT_PAD.1）→ `rect_filled`（CARD_RADIUS，star_banner_fill）+ `rect_stroke`（star_border，Inside）。
   - 星标：18×18，五角星 = 5 个三角 + 中心五边形，`Shape::convex_polygon`，`star_icon`。
   - 文案：`SUPPORT_FONT`、`text_primary`、左对齐；超宽按 `text_width` 截断并补 `…`。
-  - 按钮：「去点 Star」贴右缘（右内边距 16）——`ui.interact` + `rect_filled`（window_fill）+ `rect_stroke`（window_stroke）+ 文本（LABEL_FONT, text_primary）；点击 push `OpenStarPage`。
+  - 按钮：「去点 Star」贴右缘（右内边距 16）——`ui.interact` + `rect_filled`（window_fill）+ `rect_stroke`（window_stroke）+ 文本（ADD_BUTTON_FONT, text_primary）；点击 push `OpenStarPage`。
 - [ ] headless 测试 `about_star_hint_shows_by_default`：文本含 `about_star_hint` 与 `about_star_button`，版本行/自动检查行仍在。
 - [ ] 突变：删 `draw_star_hint` 调用 → 用例红；还原。
 - [ ] 提交。
