@@ -1399,6 +1399,9 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             return false;
         };
         let epoch = st.overlay.epoch();
+        // 落盘前的变更量与增量规模:落盘不按时间触发后,靠这两个数确认是哪道闸
+        let dirty_before = state.dirty.load(Ordering::Relaxed);
+        let (overlay_entries, overlay_bytes) = st.overlay.footprint();
         let meta = build_meta(state);
         match engine::overlay::write_merged_atomic_collect(
             st.base.as_view(),
@@ -1408,7 +1411,7 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             &mut scratch.base_remap,
             &mut scratch.new_dirs,
         ) {
-            Ok(_) => Some(epoch),
+            Ok(_) => Some((epoch, dirty_before, overlay_entries, overlay_bytes)),
             Err(e) => {
                 if engine::overlay::is_ledger_corruption(&e) {
                     // P0 实测第 N 形态:腐化哨兵 25 连刷使 flush 永不成功、
@@ -1432,7 +1435,10 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             }
         }
     };
-    let Some(epoch) = written else { return false };
+    // 写盘前取的变更量/增量规模随成功结果带出,供换基成功后记日志
+    let Some((epoch, dirty_before, overlay_entries, overlay_bytes)) = written else {
+        return false;
+    };
     match persist::load_mmap(&paths.index_file()) {
         Ok(view) => {
             // dir_map 必须与新 Base **同点提交**:合并写已产出旧号→新号表与
@@ -1442,7 +1448,10 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             // 修复与 holder 替换同处 holder(write) → dir_map 的临界区内。
             if swap_base_if_fresh(state, view, epoch, &scratch.base_remap, &scratch.new_dirs) {
                 state.dirty.store(0, Ordering::Relaxed);
-                log::info!("合并 flush 完成,Base 已 remap 为 mmap,Overlay 清零");
+                log::info!(
+                    "合并 flush 完成,Base 已 remap 为 mmap,Overlay 清零(dirty={dirty_before} overlay={overlay_entries}条/{:.1}MB)",
+                    overlay_bytes as f64 / 1e6
+                );
             } else {
                 log::info!("合并写期间有新增量(世代前移),本轮不替换,下轮重试");
                 defer_stale_merge(state);
