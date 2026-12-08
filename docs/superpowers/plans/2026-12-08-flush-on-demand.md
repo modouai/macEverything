@@ -1437,6 +1437,7 @@ git -c user.name=modouai -c user.email=zhaoyh603@163.com commit \
 **Files:**
 - Modify: `docs/specs/v1-core/product.md`（6 处）
 - Modify: `docs/specs/v1-core/tech.md`（3 处）
+- Modify: `docs/specs/memory-footprint/tech.md`（2 处：:75 变更量说明、:166 节流参数段）
 - Modify: `docs/architecture.md`（5 处）
 - Modify: `docs/usage.md`（3 处）
 - Modify: `docs/development.md`（冒烟脚本）
@@ -1482,7 +1483,7 @@ git -c user.name=modouai -c user.email=zhaoyh603@163.com commit \
 - 异常退出(崩溃、`kill -9`、断电)后,下次启动检测到会话标记 `daemon.running`:先以落盘索引应答查询,同时后台全量重扫,完成后回到就绪。
 ```
 
-- [ ] **Step 2: `docs/specs/v1-core/tech.md`**
+- [ ] **Step 2: `docs/specs/v1-core/tech.md` 与 `docs/specs/memory-footprint/tech.md`**
 
 ① 以「**落盘节流**:变更计数器;」开头的整段（单行），整行替换为：
 
@@ -1500,6 +1501,20 @@ git -c user.name=modouai -c user.email=zhaoyh603@163.com commit \
 
 ```markdown
 | 异常退出后盘面索引滞后(取消定时落盘) | 会话标记 `daemon.running`(启动写、最终落盘成功后删);启动时标记在或水位为 0 → 后台全量重扫;进程级测试覆盖 SIGTERM、`kill -9`、水位 0 三条路径 |
+```
+
+④ `docs/specs/memory-footprint/tech.md` 两处仍引用已删除的 `FLUSH_INTERVAL`,Task 1 的代码质量审查指出：
+
+- 以「- 变更量计入 `dirty`」开头的一行，整行替换为：
+
+```markdown
+- 变更量计入 `dirty`，达到累计阈值（3 万条）或 Overlay 规模闸时合并落盘（2026-12-08 起无定时落盘，见 v1-core tech.md「落盘节流」）。
+```
+
+- 以「- **节流参数放宽**」开头的一行，整行替换为：
+
+```markdown
+- **节流参数**：`FLUSH_DIRTY_LIMIT` 10k→30k（减少 113MB 全量重写与 remap 频率）；停机 flush 时机不变。2026-12-08（flush-on-demand）起定时落盘取消，`FLUSH_INTERVAL` 不再存在，运行期只由累计变更与 Overlay 规模闸触发。
 ```
 
 - [ ] **Step 3: `docs/architecture.md`**
@@ -1592,7 +1607,7 @@ HOME=/tmp/mce-dev ./target/release/macEverything stop
 - [ ] **Step 7: 提交**
 
 ```bash
-git add docs/specs/v1-core/product.md docs/specs/v1-core/tech.md docs/architecture.md docs/usage.md docs/development.md CLAUDE.md
+git add docs/specs/v1-core/product.md docs/specs/v1-core/tech.md docs/specs/memory-footprint/tech.md docs/architecture.md docs/usage.md docs/development.md CLAUDE.md
 git -c user.name=modouai -c user.email=zhaoyh603@163.com commit \
   -m "docs: 同步取消定时落盘后的落盘时机与异常退出恢复" \
   -m "v1-core 产品与技术规格、架构总览、使用指南、冒烟脚本与 CLAUDE.md 关键约定。
