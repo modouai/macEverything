@@ -317,9 +317,19 @@ fn pending_change_does_not_flush_by_time() {
     let inst = Instance::new();
     let mut child = inst.start();
     inst.wait_ready(Duration::from_secs(30));
-    // 启动补放完成后有一次落盘,等它写完再取基线
-    std::thread::sleep(Duration::from_secs(1));
-    let mtime_before = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+    // 启动补放完成后的落盘可能晚于就绪:等 index.bin 的 mtime 稳定再取基线。
+    let mut last = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+        if now == last {
+            break;
+        }
+        assert!(Instant::now() < deadline, "index.bin 在 10s 内没有稳定");
+        last = now;
+    }
+    let mtime_before = last;
     std::fs::write(inst.tree.path().join("docs").join("定时探针.txt"), b"").unwrap();
     inst.wait_found("定时探针", Duration::from_secs(10));
 

@@ -14,11 +14,16 @@ pub(crate) struct PreviousSession {
 
 /// 写标记(已存在则覆盖):`pid=<pid>\nstarted_at=<unix 秒>\n`。
 pub(crate) fn begin(paths: &DaemonPaths) -> io::Result<()> {
+    use std::io::Write;
     let started_at = unix_secs(std::time::SystemTime::now());
-    std::fs::write(
-        paths.running_marker_file(),
-        format!("pid={}\nstarted_at={started_at}\n", std::process::id()),
-    )
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(paths.running_marker_file())?;
+    f.write_all(format!("pid={}\nstarted_at={started_at}\n", std::process::id()).as_bytes())?;
+    // 标记服务断电场景:持久化后再返回,否则极端断电下标记可能未落盘,恢复退化为重放。
+    f.sync_all()
 }
 
 /// 标记存在则返回其内容。读不出(非 NotFound)时返回字段全空的结构:宁可多

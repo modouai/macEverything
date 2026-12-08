@@ -2567,7 +2567,10 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
             if trigger {
                 log::info!("启动转全量重扫(unclean={unclean} since={last_id})");
                 state.set_state(state::DEGRADED);
-                spawn_rescan(&state, &paths);
+                // 判毒分支已 spawn 时不再重复:两轮全量重扫串行白付一次扫描。
+                if !rescan_spawned {
+                    spawn_rescan(&state, &paths);
+                }
                 rescan_spawned = true;
             }
             (last_id, true, rescan_spawned)

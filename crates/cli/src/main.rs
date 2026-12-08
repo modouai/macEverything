@@ -137,14 +137,23 @@ fn run() -> Result<(), CliError> {
     match parsed.command {
         Command::Start => start(&paths),
         Command::Stop => {
-            let n = client::stop(&paths).map_err(runtime)?;
-            // 用户主动停止:落一个意图标记,GUI 存活监控看到后不再自动拉起。
-            // 只在实际 stop 成功后写;失败(如 daemon 未运行)不改变期望态。
+            let outcome = client::stop(&paths).map_err(runtime)?;
+            // 用户主动停止:Stop 响应即进程退出,无论最终落盘是否完成都要写意图
+            // 标记,否则 GUI 存活监控会把刚停掉的引擎重新拉起。
             if let Err(e) = std::fs::write(paths.stop_intent_file(), b"user stop\n") {
                 eprintln!("写入 stop 意图标记失败: {e}");
             }
-            println!("已停止,最终条目数 {n}");
-            Ok(())
+            if outcome.persisted {
+                println!("已停止,最终条目数 {}", outcome.final_entry_count);
+                Ok(())
+            } else {
+                Err(CliError::Runtime {
+                    code: None,
+                    message: "已停止,但最终落盘未完成:下次启动会自动全量重扫(详情见 daemon.log)"
+                        .into(),
+                    json: false,
+                })
+            }
         }
         Command::Query {
             json: want_json,

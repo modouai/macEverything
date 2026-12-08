@@ -162,3 +162,78 @@ fn start_with_data_dir_occupied_by_file_fails_before_spawn() {
     // 也无从产生后台引擎进程
     assert!(!dir.path().join("daemon.sock").exists());
 }
+
+/// 单连接桩 daemon:读一次请求,回一条 `Response::Stop`。accept 带期限,
+/// 路径没对上时测试失败而非永久阻塞。
+fn stub_stop_daemon(data_dir: std::path::PathBuf, ok: bool) -> std::thread::JoinHandle<()> {
+    use std::io::{Read, Write};
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(data_dir.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "CLI 未在 30s 内连接桩 daemon"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("accept 失败: {e}"),
+            }
+        };
+        s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).unwrap();
+        let n = u32::from_le_bytes(len) as usize;
+        let mut req = vec![0u8; n];
+        s.read_exact(&mut req).unwrap();
+        let out = protocol::encode(&protocol::Response::Stop {
+            ok,
+            final_entry_count: 7,
+        })
+        .unwrap();
+        s.write_all(&out).unwrap();
+        s.flush().unwrap();
+    })
+}
+
+/// 用户主动 stop 时 daemon 已停止但最终落盘未完成:CLI 须如实报错(退出码 1),
+/// 但仍写 `daemon.stop-intent`——否则 GUI 存活监控会把刚停掉的引擎重新拉起。
+/// 突变「删 main.rs 的写 intent」→ intent 断言红。
+#[test]
+fn stop_unpersisted_still_writes_stop_intent() {
+    let (dir, mut c) = isolated();
+    let data = dir.path().join("data");
+    let stub = stub_stop_daemon(data.clone(), false);
+    let out = c.arg("stop").output().unwrap();
+    stub.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("最终落盘未完成"), "{stderr}");
+    assert!(
+        data.join("daemon.stop-intent").exists(),
+        "已停止即应写 stop 意图标记"
+    );
+}
+
+/// 对照组:最终落盘完成 → 退出码 0、stdout 报条目数、intent 同样存在。
+#[test]
+fn stop_persisted_reports_count_and_writes_stop_intent() {
+    let (dir, mut c) = isolated();
+    let data = dir.path().join("data");
+    let stub = stub_stop_daemon(data.clone(), true);
+    let out = c.arg("stop").output().unwrap();
+    stub.join().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("已停止,最终条目数 7"), "{stdout}");
+    assert!(
+        data.join("daemon.stop-intent").exists(),
+        "正常停止也应写 stop 意图标记"
+    );
+}
