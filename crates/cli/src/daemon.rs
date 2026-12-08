@@ -1822,11 +1822,13 @@ fn consume_events(
                         // 开始、有事件但丢前段),零事件判定覆盖不到,抽样 diff 暴露差异。
                         // 仅对「来自落盘索引的停机重放」有意义;首扫后索引是全新全量的,
                         // 抽样只白付开销(且首扫窗口变更本就由本轮重放覆盖)。
+                        // 重扫在途(判毒/抽样/启动触发):就绪由重扫线程置,抽样
+                        // 对旧索引白做 100 次目录 diff 还会把目录记进 rescan_dirty。
+                        if state.rescanning.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if replayed_from_disk && sampling_finds_gap(&state, &paths) {
                             continue; // 已转 degraded(后台重扫),完成后自行置 READY
-                        }
-                        if state.rescanning.load(Ordering::SeqCst) {
-                            continue; // 重扫在途(判毒/抽样触发):就绪由重扫线程置
                         }
                         state.set_state(state::READY);
                         flush(&state, &paths);
@@ -2472,6 +2474,8 @@ fn handle_diff_error(
 ///
 /// 水位 0 只出现在首扫被 stop 打断的半成品上(正常索引的水位取自扫描前的全局
 /// 事件 ID):这类索引不完整,`is_replay` 又为 false,没有路径把状态置为就绪。
+/// 假设:首扫水位取自 `FSEventsGetCurrentEventId()`,正常系统不为 0;若某环境
+/// 返回 0,完整索引也会多扫一次——只多扫,不丢数据。
 fn needs_startup_rescan(unclean: bool, last_event_id: u64) -> bool {
     unclean || last_event_id == 0
 }
@@ -2495,8 +2499,11 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         .map(|n| n.get())
         .unwrap_or(8);
 
-    // (建流起点水位, 是否来自落盘索引的停机重放——首扫无需抽样对拍)
-    let (last_event_id, replayed_from_disk) = match persist::load_mmap(&paths.index_file()) {
+    // (建流起点水位, 是否来自落盘索引的停机重放——首扫无需抽样对拍,
+    //  本次启动是否真的触发了后台全量重扫)
+    let (last_event_id, replayed_from_disk, startup_rescan) = match persist::load_mmap(
+        &paths.index_file(),
+    ) {
         Ok(view) => {
             let last_id = view.meta.last_event_id;
             let built = view.meta.built_at;
@@ -2529,12 +2536,13 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
             // 启动清除之后——重扫产物替换 holder 时不会再被旧视图或清除结果
             // 覆盖。重扫期间旧索引可查,rescan_floor 之后的变更照常 diff;
             // HistoryDone 的就绪判定看到 rescanning 即交给重扫线程。
-            if needs_startup_rescan(unclean, last_id) {
+            let trigger = needs_startup_rescan(unclean, last_id);
+            if trigger {
                 log::info!("启动转全量重扫(unclean={unclean} since={last_id})");
                 state.set_state(state::DEGRADED);
                 spawn_rescan(&state, &paths);
             }
-            (last_id, true)
+            (last_id, true, trigger)
         }
         Err(e) => {
             log::info!("无可用落盘索引({e}),首扫建索引");
@@ -2575,7 +2583,7 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
             flush(&state, &paths);
             state.set_state(state::READY);
             // 从扫描前水位重放:补齐扫描窗口变更,追平后转纯实时
-            (water, false)
+            (water, false, false)
         }
     };
 
@@ -2612,7 +2620,9 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         }
     };
     let is_replay = last_event_id != fsevents::SINCE_NOW && last_event_id != 0;
-    if is_replay {
+    // 启动重扫在途时保持 DEGRADED:状态由重扫线程收尾置 READY(设计 §3 进
+    // degraded、重扫完成 → 就绪);否则本次启动会以「补齐中」显示整个重扫过程。
+    if is_replay && !startup_rescan {
         state.set_state(state::RECONCILING);
     }
     let st = state.clone();

@@ -95,6 +95,23 @@ impl Instance {
         }
     }
 
+    /// 轮询到状态 `ready` 且 `built_at` 不早于给定时刻(重扫完成的可判定信号)。
+    fn wait_ready_since(&self, since: u64, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = self.status();
+            if s["state"] == "ready" && s["built_at"].as_u64().unwrap_or(0) >= since {
+                return s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待就绪且 built_at ≥ {since} 超时,最后状态: {s}\n{}",
+                self.log_tail()
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// 轮询到查询命中。
     fn wait_found(&self, name: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
@@ -204,7 +221,7 @@ fn unclean_exit_rescans_on_next_start_and_clean_restart_does_not() {
     cross_second_boundary();
     let restarted_at = unix_now();
     let mut child = inst.start();
-    let ready = inst.wait_ready(Duration::from_secs(60));
+    let ready = inst.wait_ready_since(restarted_at, Duration::from_secs(60));
     let built_at = ready["built_at"].as_u64().expect("status 应含 built_at");
     assert!(
         built_at >= restarted_at,
@@ -217,6 +234,7 @@ fn unclean_exit_rescans_on_next_start_and_clean_restart_does_not() {
     assert!(!inst.marker().exists(), "干净停止后会话标记应删除");
     let built_clean = inst.status()["built_at"].as_u64().unwrap();
 
+    cross_second_boundary();
     let mut child = inst.start();
     let ready = inst.wait_ready(Duration::from_secs(30));
     assert_eq!(

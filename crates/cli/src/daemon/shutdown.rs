@@ -5,6 +5,8 @@ use client::DaemonPaths;
 
 /// 收尾序列(`stop` 请求与 SIGTERM/SIGINT 共用),返回(落盘成功, 条目数)。
 /// 落盘失败时标记保留:下次启动据此全量重扫。
+/// 前置条件:调用方已置 `state.stopping`——消费线程退出时的排空落盘
+/// (`if stopping { flush }`)依赖它。
 pub(super) fn shutdown_persist(state: &EngineState, paths: &DaemonPaths) -> (bool, u32) {
     // C3:Stop 落盘与重扫串行(rescan_lock → flush_lock,与 degrade_and_rescan
     // 同序)。重扫在途时,新 Base 已按 floor 落盘但窗口事件尚在 rescan_dirty
