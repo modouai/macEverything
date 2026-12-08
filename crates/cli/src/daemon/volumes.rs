@@ -165,11 +165,31 @@ fn reconcile(state: &Arc<EngineState>, paths: &DaemonPaths) -> anyhow::Result<()
     Ok(())
 }
 
+/// 卷操作在途计数(RAII):覆盖 `mount_volume` 入口到扫描收尾全程。
+/// 收尾路径据此保留会话标记,避免把「半卷」当干净结果。
+struct VolumeOp<'a>(&'a EngineState);
+
+impl<'a> VolumeOp<'a> {
+    fn enter(state: &'a EngineState) -> Self {
+        state.volume_op_depth.fetch_add(1, Ordering::SeqCst);
+        Self(state)
+    }
+}
+
+impl Drop for VolumeOp<'_> {
+    fn drop(&mut self) {
+        self.0.volume_op_depth.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// 挂载:roots/索引种子记账 → 建卷流(SINCE_NOW,早于扫描,窗口变更幂等补齐) →
 /// 全量扫(批间检查卷仍在,消失即中止转清除)→ flush。本函数在监听线程内
 /// 顺序执行:同一时刻至多一个卷在扫,不与主索引争写锁带宽。
 fn mount_volume(state: &Arc<EngineState>, paths: &DaemonPaths, vol: &Path) {
     log::info!("卷挂载,开始索引: {}", vol.display());
+    // 前置段(ensure_mutable/roots push/seed/建流)到扫描收尾都在途:中途收尾
+    // 不得把「卷根已 seed、子项未扫」的快照当干净结果。
+    let _op = VolumeOp::enter(state);
     // 冷启动直挂 Shared 后的卷写入在此按需物化(条目号 1:1,dir_map 免重建)
     ensure_mutable(state);
     state.roots.lock_recover().push(vol.to_path_buf());

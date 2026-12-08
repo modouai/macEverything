@@ -435,6 +435,10 @@ pub struct EngineState {
     spare_overlay: Mutex<Option<engine::overlay::Overlay>>,
     /// 卷全量扫描闸门(C1,见 [`VolumeScanGate`])。
     volume_scan_gate: Mutex<VolumeScanGate>,
+    /// 卷操作在途深度(mount 前置段 + 全量扫入)。收尾据此保留会话标记:
+    /// 扫描闸门(owner)只在 scan_volume_into 内部才置位,mount_volume 前置段
+    /// (整卷 seed/建流)不在闸门内——中途落盘同样会把「半卷」当干净结果。
+    volume_op_depth: AtomicU32,
     /// 事件流运行计数(保留窗口内的增量,日志每 60s 汇总一次)。
     /// 计数本身不是业务状态,中毒与否不影响索引,取 recover。
     run_stats: Mutex<RunStats>,
@@ -707,6 +711,7 @@ impl EngineState {
             merge_scratch: Mutex::new(MergeScratch::default()),
             spare_overlay: Mutex::new(None),
             volume_scan_gate: Mutex::new(VolumeScanGate::default()),
+            volume_op_depth: AtomicU32::new(0),
             run_stats: Mutex::new(RunStats::default()),
             rescan_debounce: Mutex::new(RescanDebounce::default()),
         }

@@ -21,9 +21,10 @@ const TERMINATE_POLL: Duration = Duration::from_millis(200);
 const WAIT_FOR_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
 extern "C" fn on_terminate(sig: libc::c_int) {
-    // 信号处理器内只做原子写(异步信号安全)。
-    TERMINATE_REQUESTED.store(true, Ordering::SeqCst);
+    // 信号处理器内只做原子写(异步信号安全);先记信号号再置标志,监视线程
+    // 读到的 sig 不会为 0。
     TERMINATE_SIGNAL.store(sig, Ordering::SeqCst);
+    TERMINATE_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 /// 注册 SIGTERM/SIGINT 处理器。
@@ -98,9 +99,10 @@ fn terminate_action(terminate_flag: bool, stopping: bool) -> TerminateAction {
     }
 }
 
-/// 是否有卷全量扫入在途(C1 闸门 owner 非空)。
-fn volume_scanning(state: &EngineState) -> bool {
-    state.volume_scan_gate.lock_recover().owner.is_some()
+/// 是否有卷操作在途(mount 前置段/全量扫入;C1 闸门或 mount 深度)。
+fn volume_busy(state: &EngineState) -> bool {
+    state.volume_op_depth.load(Ordering::SeqCst) > 0
+        || state.volume_scan_gate.lock_recover().owner.is_some()
 }
 
 /// 收尾序列(`stop` 请求与 SIGTERM/SIGINT 共用),返回(落盘成功, 条目数)。
@@ -116,12 +118,12 @@ pub(super) fn shutdown_persist(state: &EngineState, paths: &DaemonPaths) -> (boo
         let _ = std::fs::remove_file(paths.socket());
         return (false, 0);
     }
-    // 卷全量扫入在途(scan_volume_into,不持 rescan_lock):中途落盘会把「半卷」
-    // 当干净结果并清标记。运行期挂载的卷不会在下次启动自动重扫(reconcile 只
-    // 比对 roots 集合),未扫到的文件没有事件可补 → 永久缺失。扫描可能持续
-    // 数分钟,不等待,保留标记由下次启动全量重扫。
-    if volume_scanning(state) {
-        log::warn!("卷扫描在途即收到收尾请求:保留会话标记,下次启动重扫");
+    // 卷操作在途(mount 前置段或全量扫入):中途落盘会把「半卷」当干净结果并
+    // 清标记。运行期挂载的卷不会在下次启动自动重扫(reconcile 只比对 roots
+    // 集合),未扫到的文件没有事件可补 → 永久缺失。扫描可能持续数分钟,不等待,
+    // 保留标记由下次启动全量重扫。
+    if volume_busy(state) {
+        log::warn!("卷操作在途即收到收尾请求:保留会话标记,下次启动重扫");
         let _ = std::fs::remove_file(paths.socket());
         return (false, 0);
     }
@@ -132,14 +134,14 @@ pub(super) fn shutdown_persist(state: &EngineState, paths: &DaemonPaths) -> (boo
     // 重放与最终 flush)结束再落盘。
     let _rescan = acquire_rescan_blocking(&state.rescan_lock);
     let (ok, n) = persist_final(state, paths);
-    // 落盘期间新起的卷扫描:它的写入没有进入本次落盘,标记不能清。
-    let volume_busy = volume_scanning(state);
+    // 落盘期间新起的卷操作:它的写入没有进入本次落盘,标记不能清。
+    let volume_busy = volume_busy(state);
     if ok && !volume_busy {
         if let Err(e) = session::end(paths) {
             log::warn!("删除会话标记失败({e}):下次启动会多一次全量重扫");
         }
     } else if ok {
-        log::warn!("收尾落盘期间卷扫描启动:保留会话标记,下次启动重扫");
+        log::warn!("收尾落盘期间卷操作启动:保留会话标记,下次启动重扫");
     } else {
         log::error!("最终落盘失败,保留会话标记:下次启动全量重扫");
     }
@@ -244,6 +246,21 @@ mod tests {
             !paths.index_file().exists(),
             "卷扫描在途不得落盘(半卷落盘 = 永久缺失)"
         );
+    }
+
+    /// mount 前置段(闸门尚未置位)在途:同样不得落盘/清标记。
+    /// 突变「volume_busy 不看 volume_op_depth」→ 本测红。
+    #[test]
+    fn shutdown_persist_keeps_marker_when_volume_mount_in_progress() {
+        let (_dir, paths) = paths();
+        session::begin(&paths).unwrap();
+        let state = EngineState::new();
+        state.volume_op_depth.fetch_add(1, Ordering::SeqCst);
+
+        let (ok, n) = shutdown_persist(&state, &paths);
+
+        assert!(!ok && n == 0, "mount 在途不得报落盘成功");
+        assert!(paths.running_marker_file().exists(), "标记必须保留");
     }
 
     #[test]

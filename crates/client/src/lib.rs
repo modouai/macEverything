@@ -464,7 +464,10 @@ pub fn stop(paths: &DaemonPaths) -> Result<u32> {
             final_entry_count,
         } => Ok(final_entry_count),
         Response::Stop { ok: false, .. } => {
-            bail!("daemon 已停止,但最终落盘失败(详情见数据目录 daemon.log)")
+            bail!(
+                "daemon 已停止,但最终落盘未完成(详情见数据目录 daemon.log;\
+                 若保留了会话标记,下次启动会自动全量重扫)"
+            )
         }
         other => bail!("意外响应: {other:?}"),
     }
