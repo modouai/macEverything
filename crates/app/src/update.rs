@@ -246,6 +246,14 @@ pub fn open_website() -> Result<(), String> {
     open_url(WEBSITE_URL)
 }
 
+/// GitHub 仓库（「关于」页标星引导的按钮目标）。
+pub const STAR_URL: &str = "https://github.com/modouai/macEverything";
+
+/// 用默认浏览器打开仓库页；失败返回可读错误（调用方只记日志，非关键路径）。
+pub fn open_star_page() -> Result<(), String> {
+    open_url(STAR_URL)
+}
+
 fn open_url(url: &'static str) -> Result<(), String> {
     log::info!("打开网页: {url}");
     match std::process::Command::new("open").arg(url).spawn() {
@@ -552,5 +560,8 @@ mod tests {
             download_page(crate::i18n::Lang::En),
             "https://maceverything.modouai.dev/en/#download"
         );
+
+        // 标星引导的仓库地址不得误改。
+        assert_eq!(STAR_URL, "https://github.com/modouai/macEverything");
     }
 }

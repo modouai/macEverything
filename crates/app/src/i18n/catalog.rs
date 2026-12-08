@@ -86,6 +86,9 @@ catalog! {
     row_version: "版本" / "Version",
     row_website_link: "官网" / "Website",
     row_auto_check: "启动时自动检查更新" / "Check for Updates at Launch",
+    about_star_hint: "如果 macEverything 帮到了你，请点个 Star 支持我们"
+        / "If macEverything helps you, a Star goes a long way.",
+    about_star_button: "去点 Star" / "Star on GitHub",
     // 保存面板目录助手(设置行 + 授权引导 + 托盘待授权项)
     row_panel_assist: "目录助手" / "Directory Assist",
     row_panel_assist_desc: "在其他应用保存或打开文件时，浮出目录搜索并跳转。"

@@ -197,6 +197,8 @@ pub(crate) enum SettingsAction {
     OpenUpdatePage,
     /// 打开官网首页(版本行「官网」链接)。
     OpenWebsite,
+    /// 打开 GitHub 仓库（关于页标星引导按钮）。
+    OpenStarPage,
 }
 
 /// 一帧绘制结果：动作队列（通常为空或单条）。
@@ -616,6 +618,155 @@ fn draw_about_page(
     actions: &mut Vec<SettingsAction>,
 ) {
     draw_about_group(ui, full_w, data, palette, extra_h, actions);
+    draw_star_hint(ui, full_w, palette, actions);
+}
+
+/// 关于页底部的 GitHub 标星引导卡（方案 A：关于卡片下方的独立强调卡）。
+///
+/// 内容：星标（painter 自绘，不依赖字形）+ 文案（超宽截断）+「去点 Star」按钮。
+/// 常驻显示，不提供关闭。
+fn draw_star_hint(
+    ui: &mut egui::Ui,
+    full_w: f32,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    const H: f32 = 56.0;
+    const PAD_X: f32 = 16.0;
+    const GAP: f32 = 12.0;
+    const STAR: f32 = 18.0;
+    let inner_w = (full_w - 2.0 * CONTENT_PAD.1).max(0.0);
+    ui.add_space(GROUP_GAP);
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(full_w, H), egui::Sense::hover());
+    let card = egui::Rect::from_min_size(
+        egui::pos2(slot.left() + CONTENT_PAD.1, slot.top()),
+        egui::vec2(inner_w, H),
+    );
+    let radius = egui::CornerRadius::same(CARD_RADIUS);
+    ui.painter()
+        .rect_filled(card, radius, palette.star_banner_fill);
+    ui.painter().rect_stroke(
+        card,
+        radius,
+        egui::Stroke::new(1.0, palette.star_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 星标：五角星拆成 5 个三角 + 中心五边形（全部凸形，painter 直接填充）。
+    let star_center = egui::pos2(card.left() + PAD_X + STAR / 2.0, card.center().y);
+    draw_star_icon(ui, star_center, STAR, palette.star_icon);
+
+    // 右侧：「去点 Star」按钮 + ×；先量按钮宽度再排文案区。
+    let button_label = i18n::s().about_star_button;
+    let button_w = text_width(ui, button_label, ADD_BUTTON_FONT) + 2.0 * ADD_BUTTON_PAD_X;
+    let button_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            card.right() - PAD_X - button_w,
+            card.center().y - ADD_BUTTON_H / 2.0,
+        ),
+        egui::vec2(button_w, ADD_BUTTON_H),
+    );
+
+    // 文案区：星标右侧到按钮左侧；超出可用宽度截断补省略号（英文兜底）。
+    let text_left = star_center.x + STAR / 2.0 + GAP;
+    let text_right = button_rect.left() - GAP;
+    let hint = truncate_hint(
+        ui,
+        i18n::s().about_star_hint,
+        (text_right - text_left).max(0.0),
+    );
+    draw_text(
+        ui,
+        egui::Rect::from_min_max(
+            egui::pos2(text_left, card.top()),
+            egui::pos2(text_right.max(text_left), card.bottom()),
+        ),
+        &hint,
+        SUPPORT_FONT,
+        palette.text_primary,
+        egui::Align2::LEFT_CENTER,
+    );
+
+    // 按钮：窗口底 + 1px 描边（在暖色卡上不再叠白），点击打开仓库页。
+    let button = ui
+        .interact(
+            button_rect,
+            ui.scope_id().with("about-star-button"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let button_fill = if button.is_pointer_button_down_on() {
+        palette.window_fill.gamma_multiply(0.92)
+    } else if button.hovered() {
+        palette.window_fill.gamma_multiply(1.05)
+    } else {
+        palette.window_fill
+    };
+    let button_radius = egui::CornerRadius::same(ADD_BUTTON_RADIUS);
+    ui.painter()
+        .rect_filled(button_rect, button_radius, button_fill);
+    ui.painter().rect_stroke(
+        button_rect,
+        button_radius,
+        egui::Stroke::new(1.0, palette.window_stroke),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        button_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        button_label,
+        ui_font::id(ADD_BUTTON_FONT),
+        palette.text_primary,
+    );
+    if button.clicked() {
+        actions.push(SettingsAction::OpenStarPage);
+    }
+}
+
+/// 五角星图标：外/内顶点交错，5 个三角 + 中心五边形，全部凸形。
+fn draw_star_icon(ui: &egui::Ui, center: egui::Pos2, size: f32, color: egui::Color32) {
+    let outer = size / 2.0;
+    let inner = outer * 0.42;
+    let mut outer_pts = Vec::with_capacity(5);
+    let mut inner_pts = Vec::with_capacity(5);
+    for k in 0..5 {
+        let a_out = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / 5.0;
+        let a_in = a_out + std::f32::consts::PI / 5.0;
+        outer_pts.push(center + egui::vec2(a_out.cos(), a_out.sin()) * outer);
+        inner_pts.push(center + egui::vec2(a_in.cos(), a_in.sin()) * inner);
+    }
+    let painter = ui.painter();
+    for k in 0..5 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![outer_pts[k], inner_pts[k], inner_pts[(k + 4) % 5]],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        inner_pts,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// 按可用宽度截断文案，超出补省略号（逐字符推进，短文案零开销）。
+fn truncate_hint(ui: &egui::Ui, text: &str, avail: f32) -> String {
+    if text_width(ui, text, SUPPORT_FONT) <= avail {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut probe = out.clone();
+        probe.push(ch);
+        probe.push('…');
+        if text_width(ui, &probe, SUPPORT_FONT) > avail {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 /// 高级页：命令行工具安装器。
@@ -3014,6 +3165,24 @@ mod tests {
             dy >= desc.galley.size().y * 0.9,
             "错误行与说明行重叠: dy={dy}, 行高={}",
             desc.galley.size().y
+        );
+    }
+
+    /// 标星引导：默认显示（文案 + 按钮都出现在关于页）。
+    #[test]
+    fn about_star_hint_shows_by_default() {
+        let mut data = layout_test_data();
+        data.active_tab = SettingsTab::About;
+        let out = run_body(&data);
+        let texts = all_texts(&out);
+        let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();
+        assert!(
+            labels.contains(&i18n::s().about_star_hint),
+            "默认应显示标星引导文案"
+        );
+        assert!(
+            labels.contains(&i18n::s().about_star_button),
+            "默认应显示「去点 Star」按钮"
         );
     }
 
