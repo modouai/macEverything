@@ -1606,12 +1606,22 @@ fn flush_retry_backoff(failures: u32) -> Duration {
 }
 
 fn should_flush(state: &EngineState) -> bool {
+    // 空闲快路径:消费循环每 150ms 走到这里,dirty 为 0 时只读一次原子计数,
+    // 不取 holder / last_flush 锁(重扫 swap、冷启动整份写盘持有 holder 写锁
+    // 时,空闲 tick 不应排队等它)。
+    let dirty = state.dirty.load(Ordering::Relaxed);
+    if dirty == 0 {
+        return false;
+    }
+    // 锁顺序:先 overlay_over(holder 读锁)、后 last_flush,与 flush_merged 的
+    // holder → last_flush 同序;两把锁不得同时持有(guard 均为语句级临时量)。
+    let overlay_over = overlay_over_limit(state);
     let since_last = state.last_flush.lock_recover().elapsed();
     should_flush_with(
-        state.dirty.load(Ordering::Relaxed),
+        dirty,
         state.flush_failures.load(Ordering::Relaxed),
         since_last,
-        overlay_over_limit(state),
+        overlay_over,
     )
 }
 
