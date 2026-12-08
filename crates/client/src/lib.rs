@@ -47,6 +47,11 @@ impl DaemonPaths {
     pub fn stop_intent_file(&self) -> PathBuf {
         self.data_dir.join("daemon.stop-intent")
     }
+    /// 会话标记:daemon 运行期间存在,最终落盘成功后删除。启动时仍存在 = 上次
+    /// 未正常收尾(崩溃/强杀/断电),盘面索引可能滞后。
+    pub fn running_marker_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.running")
+    }
 }
 
 /// 连接 daemon;连不上返回 None(调用方据此走离线降级)。

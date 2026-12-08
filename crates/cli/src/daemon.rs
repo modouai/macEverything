@@ -13,6 +13,8 @@ use engine::query::{MetaRow, SortKey};
 use engine::reconcile;
 use engine::watcher::{self, DirBatcher};
 
+mod session;
+mod shutdown;
 mod volumes;
 use protocol::{self, Gap, HitEntry, Request, Response};
 use std::collections::{HashMap, HashSet};
@@ -2466,8 +2468,16 @@ fn handle_diff_error(
     }
 }
 
+/// 启动即全量重扫的判定:上次会话未正常收尾,或落盘索引水位为 0。
+///
+/// 水位 0 只出现在首扫被 stop 打断的半成品上(正常索引的水位取自扫描前的全局
+/// 事件 ID):这类索引不完整,`is_replay` 又为 false,没有路径把状态置为就绪。
+fn needs_startup_rescan(unclean: bool, last_event_id: u64) -> bool {
+    unclean || last_event_id == 0
+}
+
 /// 冷启动编排(独立线程):有索引 → 直挂 Shared 秒开(零物化)→ 重放;无/损坏 → 首扫。
-fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
+fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Result<()> {
     // serve 已在接受连接前完成加载/迁移；此处只取快照，避免重读覆盖并发偏好写。
     let cfg = state.cfg.lock_recover().clone();
     // 外接卷(external-volumes):挂载中的期望卷并入初始 roots——落盘索引路径
@@ -2515,6 +2525,15 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
             // 落盘索引不重扫,脏卷条目无自然消亡机制,必须在建流/就绪前清掉。
             // (有待清卷时内部按需转可变;无卷变更则保持 Shared 常驻。)
             volumes::purge_unmounted(&state, &paths, &desired_set);
+            // 上次会话未正常收尾,或盘面水位为 0:后台全量重扫。放在挂载视图与
+            // 启动清除之后——重扫产物替换 holder 时不会再被旧视图或清除结果
+            // 覆盖。重扫期间旧索引可查,rescan_floor 之后的变更照常 diff;
+            // HistoryDone 的就绪判定看到 rescanning 即交给重扫线程。
+            if needs_startup_rescan(unclean, last_id) {
+                log::info!("启动转全量重扫(unclean={unclean} since={last_id})");
+                state.set_state(state::DEGRADED);
+                spawn_rescan(&state, &paths);
+            }
             (last_id, true)
         }
         Err(e) => {
@@ -2567,13 +2586,14 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
         .collect();
     // 会话边界行:日志带时间戳后,靠这一行切分「哪段属于哪次启动、重放自哪个水位」。
     log::info!(
-        "daemon 启动: pid={} version={} data_dir={} roots={:?} since={} replayed_from_disk={}",
+        "daemon 启动: pid={} version={} data_dir={} roots={:?} since={} replayed_from_disk={} unclean={}",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
         paths.data_dir.display(),
         roots_str,
         last_event_id,
         replayed_from_disk,
+        unclean,
     );
     let (stream, rx) = match fsevents::start_stream(
         &roots_str.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -2798,18 +2818,13 @@ fn dispatch(req: Request, state: &Arc<EngineState>, paths: &DaemonPaths) -> Resp
         Request::Ping { .. } => Response::Pong,
         Request::Stop { .. } => {
             state.stopping.store(true, Ordering::SeqCst);
-            // C3:Stop 落盘与重扫串行(rescan_lock → flush_lock,与
-            // degrade_and_rescan 同序)。重扫在途时,新 Base 已按 floor 落盘但
-            // 窗口事件尚在 rescan_dirty 待重放 / 待合并;此刻 persist_final 可能
-            // 把「扫描产物 + 超前 applied 水位」写进盘面(或反之),留下重启后
-            // 无法自愈的缺口。等一整轮重扫(含重放与最终 flush)结束再落盘。
-            let _rescan = acquire_rescan_blocking(&state.rescan_lock);
-            // 最终落盘完成后才响应(契约:响应即落盘已保证);落盘失败如实 ok=false
-            let (ok, n) = persist_final(state, paths);
-            let _ = std::fs::remove_file(paths.socket());
+            // 收尾序列与 SIGTERM/SIGINT 共用:等在途重扫 → 最终落盘 → 清会话
+            // 标记 → 删 socket。最终落盘完成后才响应(契约:响应即落盘已保证);
+            // 落盘失败如实 ok=false。
+            let (ok, final_entry_count) = shutdown::shutdown_persist(state, paths);
             Response::Stop {
                 ok,
-                final_entry_count: n,
+                final_entry_count,
             }
         }
         Request::ExcludeList { .. } => Response::Exclude {
@@ -3054,6 +3069,23 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| default_hook(info)));
     }));
     let listener = bind_single_instance(&paths.socket())?;
+    // 会话标记:单实例成立(绑定成功)后立即写,早于任何索引变更。标记在上次
+    // 会话结束时仍在 = 上次未正常收尾(崩溃/强杀/断电),盘面索引可能滞后,
+    // 冷启动后台全量重扫。写失败只告警:识别不了异常退出时恢复退化为重放。
+    let unclean = match session::previous(&paths) {
+        Some(prev) => {
+            log::warn!(
+                "上次会话未正常收尾(pid={:?} started_at={:?}):落盘索引可能滞后,转全量重扫",
+                prev.pid,
+                prev.started_at
+            );
+            true
+        }
+        None => false,
+    };
+    if let Err(e) = session::begin(&paths) {
+        log::warn!("写入会话标记失败({e}):异常退出后将无法识别,恢复退化为重放");
+    }
     let state = Arc::new(EngineState::new());
     // 接受连接前完成配置读取/迁移：查询与偏好写都依赖 cfg，不能把 None/旧值
     // 暴露给冷启动窗口，也不能让 HiddenSet/reset 在迁移赋值前落地。
@@ -3063,7 +3095,7 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
         let st = state.clone();
         let p = paths.clone();
         spawn_guarded("cold-start", move || {
-            if let Err(e) = cold_start(st, p) {
+            if let Err(e) = cold_start(st, p, unclean) {
                 log::error!("冷启动失败: {e:#}");
             }
         });
@@ -4486,6 +4518,21 @@ mod tests {
         let state = Arc::new(EngineState::new());
         state.dirty.store(FLUSH_DIRTY_LIMIT, Ordering::Relaxed);
         assert!(should_flush(&state), "dirty 达阈值应触发");
+    }
+
+    /// 启动重扫判定:异常退出(标记在)或水位 0 都要重扫;两者皆无只重放。
+    /// 突变「去掉 `last_event_id == 0`」→ 第二条断言红。
+    #[test]
+    fn startup_rescan_on_unclean_session_or_zero_watermark() {
+        assert!(needs_startup_rescan(true, 1_000));
+        assert!(
+            needs_startup_rescan(false, 0),
+            "水位 0 = 首扫被打断的半成品"
+        );
+        assert!(
+            !needs_startup_rescan(false, 1_000),
+            "干净收尾 + 有效水位:只重放"
+        );
     }
 
     /// Overlay 规模闸:条目数或 arena 字节任一到上限即触发。
