@@ -41,7 +41,7 @@
 | Overlay ≥ 150 000 条，或 arena ≥ 32 MiB | 合并落盘（不变） |
 | 距上次落盘满任意时长 | 不落盘（删除原 120 秒条件） |
 | `stop` 请求 / SIGTERM / SIGINT | 等在途重扫 → 最终落盘 → 落盘成功则删除 `daemon.running` → 删除 socket → 退出 |
-| 收尾时启动装载或启动触发的重扫未完成 | 不落盘，保留 `daemon.running`；`stop` 应答 `ok=false`，信号路径退出码 1；下次启动重扫 |
+| 收尾时启动装载或启动触发的重扫未完成 | 不落盘，保留 `daemon.running`；`stop` 应答 `ok=false`，CLI 仍按「已停止」写 `daemon.stop-intent`（GUI 不再拉起）并退出码 1，信号路径退出码 1；下次启动重扫 |
 | 收尾时卷操作在途（`mount_volume` 前置段或全量扫入） | 同上。运行期挂载的卷不会在下次启动自动重扫，半卷落盘会永久缺失 |
 | 最终落盘失败 | 保留 `daemon.running` 并记日志；`stop` 应答 `ok=false`，信号路径退出码 1 |
 | daemon 单实例绑定成功 | 写 `daemon.running`（内容为 pid 与启动时间），早于任何索引变更 |
@@ -176,7 +176,7 @@ if needs_startup_rescan(unclean, last_event_id) {
 - **SIGTERM 与 `stop` 并发**：两路各自执行一次 `shutdown_persist`（`flush_lock` 串行化，不损坏索引）；信号路径的退出可能截断 Stop 的应答，CLI 报连接错误，落盘已完成。
 - **`cold_start` 早期失败**（例如 HOME 未设置时 `default_roots()` 报错）会让 `recovery_pending` 保持 true：此后每次收尾都保留标记、每次启动重扫。保守退化，生产路径 HOME 恒在。
 - **卷操作在途的残窗**：落盘后检查与进程退出之间存在抢占级窗口；卷扫描只有最终 flush 才写盘，`flush_lock` 保证它排在落盘之后。
-- **`stop` 落盘未完成时的文案**：client 报「daemon 已停止,但最终落盘未完成(…若保留了会话标记,下次启动会自动全量重扫)」，不再笼统称「落盘失败」。
+- **`stop` 落盘未完成时的语义**：`client::stop` 返回 `StopOutcome { persisted, final_entry_count }`，`ok=false` 不再当作错误——daemon 已停止是既成事实。CLI 照常写 `daemon.stop-intent`（GUI 存活监控不再拉起），提示「已停止,但最终落盘未完成:下次启动会自动全量重扫」，退出码 1。
 
 ## 6. 测试与验收
 
