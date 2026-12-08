@@ -179,20 +179,22 @@ where
 
 /// 停机时长超过此阈值且重放零事件 → 判重放不可信,转全量重扫(ADR-5 保守判定器)。
 pub const REPLAY_DOWNTIME_THRESHOLD_SECS: u64 = 48 * 3600;
-/// 落盘节流:距上次落盘超过此间隔且有变更 → 触发快照。
-/// T4 放宽(tech.md §4.3):mmap Base 落地后落盘不再承担内存压力缓解(A1 由
-/// 「常驻 = mmap Base + 小 Overlay」兜底),拉长间隔/提高批量以减少全量重写与
-/// remap 频率;停机 flush 时机不变。
-const FLUSH_INTERVAL: Duration = Duration::from_secs(120);
-/// 落盘节流:累计变更超过此条数 → 立即触发快照(放宽理由同上)。
+/// 落盘不按时间触发(flush-on-demand):运行期只有累计变更或 Overlay 规模到阈值
+/// 才合并落盘;stop、终止信号、重扫收尾、卷挂载卸载、启动补放完成各自触发。
+/// 单次合并落盘把整份索引写两遍(135 万条 ≈ 297MB),按 120s 定时触发时实机
+/// 49.6 小时写 94GB。异常退出后盘面的滞后由会话标记识别并全量重扫(见
+/// `session`),不靠定时落盘缩短重放窗口。
+///
+/// 累计变更超过此条数 → 立即触发快照。
 const FLUSH_DIRTY_LIMIT: u64 = 30_000;
 /// 落盘失败后的重试退避基值(I4):连续失败按 5s、10s、20s…… 指数退避,上限
-/// `FLUSH_INTERVAL`。没有它时 `dirty >= FLUSH_DIRTY_LIMIT` 会在 150ms 消费
-/// 循环里每轮都命中(写失败的 dirty 不清零)→ 全量遍历 + 写盘尝试打满 CPU/IO
-/// (数据目录 ENOSPC/只读的实测形态)。
+/// `FLUSH_RETRY_BACKOFF_MAX`。没有它时 `dirty >= FLUSH_DIRTY_LIMIT` 会在 150ms
+/// 消费循环里每轮都命中(写失败的 dirty 不清零)→ 全量遍历 + 写盘尝试打满
+/// CPU/IO(数据目录 ENOSPC/只读的实测形态)。
 const FLUSH_RETRY_BASE: Duration = Duration::from_secs(5);
-/// 退避指数的封顶位移(5s << 5 = 160s,再被 FLUSH_INTERVAL 截断)。
+/// 退避指数的封顶位移(5s << 5 = 160s,再被 `FLUSH_RETRY_BACKOFF_MAX` 截断)。
 const FLUSH_RETRY_MAX_SHIFT: u32 = 5;
+const FLUSH_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
 /// Overlay 规模上限:条目数或三段 arena 字节超限即触发合并(即便变更计数未到
 /// 阈值)。目录 diff 会把整份 listing 收进 Overlay,大目录/事件风暴下条目数可
 /// 远超 dirty 计数;无上限时单次增量可长到百万级(堆峰值与 flush 后死页都随之
@@ -1592,7 +1594,7 @@ fn status_entry_count(state: &EngineState) -> u32 {
     }
 }
 
-/// 连续失败的重试退避(I4):5s、10s、20s、40s、80s、120s(封顶正常间隔)。
+/// 连续失败的重试退避(I4):5s、10s、20s、40s、80s、120s(封顶)。
 fn flush_retry_backoff(failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
@@ -1600,7 +1602,7 @@ fn flush_retry_backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(FLUSH_RETRY_MAX_SHIFT);
     FLUSH_RETRY_BASE
         .saturating_mul(1u32 << shift)
-        .min(FLUSH_INTERVAL)
+        .min(FLUSH_RETRY_BACKOFF_MAX)
 }
 
 fn should_flush(state: &EngineState) -> bool {
@@ -1615,12 +1617,8 @@ fn should_flush(state: &EngineState) -> bool {
     if failures > 0 && last.elapsed() < flush_retry_backoff(failures) {
         return false;
     }
-    if dirty >= FLUSH_DIRTY_LIMIT || last.elapsed() >= FLUSH_INTERVAL {
-        return true;
-    }
-    // 规模闸:变更计数不高但 Overlay 已长大(整份 listing 收录的目录多)时,
-    // 同样立即合并,防单次增量无界增长。
-    overlay_over_limit(state)
+    // 规模闸:变更计数或 Overlay 规模任一到阈值即合并,防单次增量无界增长。
+    dirty >= FLUSH_DIRTY_LIMIT || overlay_over_limit(state)
 }
 
 /// Overlay 是否已超过常驻规模上限(条目数或三段 arena 字节)。
@@ -1629,10 +1627,15 @@ fn overlay_over_limit(state: &EngineState) -> bool {
     match &*h {
         IndexHolder::Overlaid(st) => {
             let (entries, arena_bytes) = st.overlay.footprint();
-            entries >= OVERLAY_FLUSH_ENTRIES || arena_bytes >= OVERLAY_FLUSH_BYTES
+            overlay_exceeds_limit(entries, arena_bytes)
         }
         _ => false,
     }
+}
+
+/// 规模闸判定:Overlay 条目数或三段 arena 字节任一到上限。
+fn overlay_exceeds_limit(entries: usize, arena_bytes: usize) -> bool {
+    entries >= OVERLAY_FLUSH_ENTRIES || arena_bytes >= OVERLAY_FLUSH_BYTES
 }
 
 /// 应用一批目录 diff,全部完成后推进已应用水位。
@@ -4430,13 +4433,49 @@ mod tests {
 
     // ---------- T4:flush 合并写 + P0 替换段迁移 ----------
 
-    /// 节流常量钉(T4 放宽,memory-footprint tech.md §4.3):落盘不再承担内存
-    /// 压力缓解(mmap Base 兜底 A1),放宽到 120s/30k 减少全量重写与 remap 频率。
-    /// 突变「改回 30s/10k」或「注释与值脱节」此测必红。
+    // ---------- flush-on-demand:落盘不按时间触发 ----------
+
+    /// flush-on-demand:运行期只有变更量或 Overlay 规模到阈值才落盘。单次合并
+    /// 落盘重写整份索引(135 万条 ≈ 297MB,写两遍),按时间触发时实机两天写 94GB。
+    /// 突变「恢复 `last.elapsed() >= 间隔` 条件」→ 本测红。
     #[test]
-    fn flush_throttle_constants_match_spec() {
-        assert_eq!(FLUSH_INTERVAL, Duration::from_secs(120), "间隔 30s→120s");
+    fn elapsed_time_alone_never_triggers_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(EngineState::new());
+        let mut idx = Index::new();
+        idx.insert(dir.path().to_string_lossy().as_ref(), NO_PARENT, true);
+        *state.holder.write_fail_fast("holder") = IndexHolder::Overlaid(Box::new(OverlaidState {
+            base: BaseRef::Heap(idx),
+            overlay: engine::overlay::Overlay::new(),
+        }));
+        state.dirty.store(1, Ordering::Relaxed);
+        *state.last_flush.lock_recover() = Instant::now() - Duration::from_secs(24 * 3600);
+
+        assert!(
+            !should_flush(&state),
+            "距上次落盘一天但只有 1 条变更:不得触发整份索引重写"
+        );
+    }
+
+    /// 变更阈值钉(T4 放宽,memory-footprint tech.md §4.3):10k→30k。
+    #[test]
+    fn flush_triggers_at_dirty_limit() {
         assert_eq!(FLUSH_DIRTY_LIMIT, 30_000, "条数 10k→30k");
+        let state = Arc::new(EngineState::new());
+        state.dirty.store(FLUSH_DIRTY_LIMIT, Ordering::Relaxed);
+        assert!(should_flush(&state), "dirty 达阈值应触发");
+    }
+
+    /// Overlay 规模闸:条目数或 arena 字节任一到上限即触发。
+    /// 突变「把 `>=` 改成 `>`」或「去掉任一条件」→ 本测红。
+    #[test]
+    fn overlay_size_gate_triggers_at_either_limit() {
+        assert!(!overlay_exceeds_limit(
+            OVERLAY_FLUSH_ENTRIES - 1,
+            OVERLAY_FLUSH_BYTES - 1
+        ));
+        assert!(overlay_exceeds_limit(OVERLAY_FLUSH_ENTRIES, 0));
+        assert!(overlay_exceeds_limit(0, OVERLAY_FLUSH_BYTES));
     }
 
     /// P0 替换段迁移钉(T4):重扫替换段必须「直写落盘 → remap mmap Base → 清
