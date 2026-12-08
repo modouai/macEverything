@@ -13,6 +13,8 @@ use engine::query::{MetaRow, SortKey};
 use engine::reconcile;
 use engine::watcher::{self, DirBatcher};
 
+mod session;
+mod shutdown;
 mod volumes;
 use protocol::{self, Gap, HitEntry, Request, Response};
 use std::collections::{HashMap, HashSet};
@@ -179,20 +181,22 @@ where
 
 /// 停机时长超过此阈值且重放零事件 → 判重放不可信,转全量重扫(ADR-5 保守判定器)。
 pub const REPLAY_DOWNTIME_THRESHOLD_SECS: u64 = 48 * 3600;
-/// 落盘节流:距上次落盘超过此间隔且有变更 → 触发快照。
-/// T4 放宽(tech.md §4.3):mmap Base 落地后落盘不再承担内存压力缓解(A1 由
-/// 「常驻 = mmap Base + 小 Overlay」兜底),拉长间隔/提高批量以减少全量重写与
-/// remap 频率;停机 flush 时机不变。
-const FLUSH_INTERVAL: Duration = Duration::from_secs(120);
-/// 落盘节流:累计变更超过此条数 → 立即触发快照(放宽理由同上)。
+/// 落盘不按时间触发(flush-on-demand):运行期只有累计变更或 Overlay 规模到阈值
+/// 才合并落盘;stop、终止信号、重扫收尾、卷挂载卸载、启动补放完成各自触发。
+/// 单次合并落盘把整份索引写两遍(135 万条 ≈ 297MB),按 120s 定时触发时实机
+/// 49.6 小时写 94GB。异常退出后盘面的滞后由会话标记识别并全量重扫(见
+/// `session`),不靠定时落盘缩短重放窗口。
+///
+/// 累计变更达到此条数 → 立即触发快照。
 const FLUSH_DIRTY_LIMIT: u64 = 30_000;
 /// 落盘失败后的重试退避基值(I4):连续失败按 5s、10s、20s…… 指数退避,上限
-/// `FLUSH_INTERVAL`。没有它时 `dirty >= FLUSH_DIRTY_LIMIT` 会在 150ms 消费
-/// 循环里每轮都命中(写失败的 dirty 不清零)→ 全量遍历 + 写盘尝试打满 CPU/IO
-/// (数据目录 ENOSPC/只读的实测形态)。
+/// `FLUSH_RETRY_BACKOFF_MAX`。没有它时 `dirty >= FLUSH_DIRTY_LIMIT` 会在 150ms
+/// 消费循环里每轮都命中(写失败的 dirty 不清零)→ 全量遍历 + 写盘尝试打满
+/// CPU/IO(数据目录 ENOSPC/只读的实测形态)。
 const FLUSH_RETRY_BASE: Duration = Duration::from_secs(5);
-/// 退避指数的封顶位移(5s << 5 = 160s,再被 FLUSH_INTERVAL 截断)。
+/// 退避指数的封顶位移(5s << 5 = 160s,再被 `FLUSH_RETRY_BACKOFF_MAX` 截断)。
 const FLUSH_RETRY_MAX_SHIFT: u32 = 5;
+const FLUSH_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
 /// Overlay 规模上限:条目数或三段 arena 字节超限即触发合并(即便变更计数未到
 /// 阈值)。目录 diff 会把整份 listing 收进 Overlay,大目录/事件风暴下条目数可
 /// 远超 dirty 计数;无上限时单次增量可长到百万级(堆峰值与 flush 后死页都随之
@@ -367,12 +371,16 @@ pub struct EngineState {
     /// → 又触发重扫(实测 420 次重复重扫,日志刷屏且索引永在重扫)。
     rescan_floor: AtomicU64,
     stopping: AtomicBool,
+    /// 恢复未完成:盘面可能不可信——启动装载尚未完成,或启动触发的全量重扫
+    /// 尚未完成。置位期间收尾不得落盘/清标记(否则下次启动会跳过本该发生的
+    /// 重扫,留下静默缺口)。装载完成且无重扫、或任一全量重扫收尾后清零。
+    recovery_pending: AtomicBool,
     dirty: AtomicU64,
     last_flush: Mutex<Instant>,
     /// 连续落盘失败次数(I4):`should_flush` 据此做指数退避,防写失败时
     /// 「dirty ≥ 阈值 → 每 150ms 全量遍历 + 写盘」紧循环。成功清零。
     flush_failures: AtomicU32,
-    /// 落盘串行锁:stop 落盘与消费线程退出落盘/节流落盘互斥(曾实测并发
+    /// 落盘串行锁:stop 落盘与消费线程退出落盘/闸门触发落盘互斥(曾实测并发
     /// write_atomic 交错损坏索引;tmp 名唯一化之外的语义级双保险)。
     flush_lock: Mutex<()>,
     dir_map: Mutex<DirIndexMap>,
@@ -427,6 +435,10 @@ pub struct EngineState {
     spare_overlay: Mutex<Option<engine::overlay::Overlay>>,
     /// 卷全量扫描闸门(C1,见 [`VolumeScanGate`])。
     volume_scan_gate: Mutex<VolumeScanGate>,
+    /// 卷操作在途深度(mount 前置段 + 全量扫入)。收尾据此保留会话标记:
+    /// 扫描闸门(owner)只在 scan_volume_into 内部才置位,mount_volume 前置段
+    /// (整卷 seed/建流)不在闸门内——中途落盘同样会把「半卷」当干净结果。
+    volume_op_depth: AtomicU32,
     /// 事件流运行计数(保留窗口内的增量,日志每 60s 汇总一次)。
     /// 计数本身不是业务状态,中毒与否不影响索引,取 recover。
     run_stats: Mutex<RunStats>,
@@ -675,6 +687,7 @@ impl EngineState {
             applied_event_id: AtomicU64::new(0),
             rescan_floor: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
+            recovery_pending: AtomicBool::new(false),
             dirty: AtomicU64::new(0),
             last_flush: Mutex::new(Instant::now()),
             flush_failures: AtomicU32::new(0),
@@ -698,6 +711,7 @@ impl EngineState {
             merge_scratch: Mutex::new(MergeScratch::default()),
             spare_overlay: Mutex::new(None),
             volume_scan_gate: Mutex::new(VolumeScanGate::default()),
+            volume_op_depth: AtomicU32::new(0),
             run_stats: Mutex::new(RunStats::default()),
             rescan_debounce: Mutex::new(RescanDebounce::default()),
         }
@@ -1266,7 +1280,7 @@ fn build_meta_at(state: &EngineState, watermark: u64) -> IndexMeta {
 fn flush(state: &EngineState, paths: &DaemonPaths) {
     // 落盘串行域只覆盖写盘/换基;压力归还在锁释放后执行——8 轮
     // malloc_zone_pressure_relief 不需要与其它落盘路径互斥,持锁跑会无谓拉长
-    // flush 串行段(消费循环的落盘节流、stop 落盘都在等这把锁)。
+    // flush 串行段(消费循环的闸门触发落盘、stop 落盘都在等这把锁)。
     let relieve = {
         let _guard = state.flush_lock.lock_fail_fast("flush_lock");
         // 先按当前形态选路;形态只可能被并发 diff 从 Mutable/Shared 转成
@@ -1385,6 +1399,9 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             return false;
         };
         let epoch = st.overlay.epoch();
+        // 落盘前的变更量与增量规模:落盘不按时间触发后,靠这两个数确认是哪道闸
+        let dirty_before = state.dirty.load(Ordering::Relaxed);
+        let (overlay_entries, overlay_bytes) = st.overlay.footprint();
         let meta = build_meta(state);
         match engine::overlay::write_merged_atomic_collect(
             st.base.as_view(),
@@ -1394,14 +1411,14 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             &mut scratch.base_remap,
             &mut scratch.new_dirs,
         ) {
-            Ok(_) => Some(epoch),
+            Ok(_) => Some((epoch, dirty_before, overlay_entries, overlay_bytes)),
             Err(e) => {
                 if engine::overlay::is_ledger_corruption(&e) {
                     // P0 实测第 N 形态:腐化哨兵 25 连刷使 flush 永不成功、
                     // Overlay 无限增长(1.40M→2.38M 合成读数)。止损 = 置自愈
                     // 位,由消费循环触发降级全量重扫(全新 Base 一次清零账本与
-                    // 垃圾条目)。同时清 dirty + 推进节流起点:毒账本上重复全量
-                    // 遍历毫无收益(实测 5839 次连刷),等下个积累窗口再试。
+                    // 垃圾条目)。同时清 dirty + 推进退避锚点(`last_flush`):毒账本
+                    // 上重复全量遍历毫无收益(实测 5839 次连刷),等下个积累窗口再试。
                     state.heal_requested.store(true, Ordering::SeqCst);
                     log::error!("合并写遇账本腐化,已置降级重扫自愈位: {e}");
                     state.dirty.store(0, Ordering::Relaxed);
@@ -1409,7 +1426,7 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
                     *state.last_flush.lock_recover() = Instant::now();
                 } else {
                     log::error!("合并落盘失败: {e}");
-                    // I4:失败也推进节流起点并累计失败次数——否则 dirty 恒 ≥
+                    // I4:失败也推进退避锚点并累计失败次数——否则 dirty 恒 ≥
                     // 阈值时每个 150ms 轮次都会重新触发全量遍历 + 写盘。
                     state.flush_failures.fetch_add(1, Ordering::Relaxed);
                     *state.last_flush.lock_recover() = Instant::now();
@@ -1418,7 +1435,10 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             }
         }
     };
-    let Some(epoch) = written else { return false };
+    // 写盘前取的变更量/增量规模随成功结果带出,供换基成功后记日志
+    let Some((epoch, dirty_before, overlay_entries, overlay_bytes)) = written else {
+        return false;
+    };
     match persist::load_mmap(&paths.index_file()) {
         Ok(view) => {
             // dir_map 必须与新 Base **同点提交**:合并写已产出旧号→新号表与
@@ -1428,19 +1448,22 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
             // 修复与 holder 替换同处 holder(write) → dir_map 的临界区内。
             if swap_base_if_fresh(state, view, epoch, &scratch.base_remap, &scratch.new_dirs) {
                 state.dirty.store(0, Ordering::Relaxed);
-                log::info!("合并 flush 完成,Base 已 remap 为 mmap,Overlay 清零");
+                log::info!(
+                    "合并 flush 完成,Base 已 remap 为 mmap,Overlay 清零(dirty={dirty_before} overlay={overlay_entries}条/{:.1}MB)",
+                    overlay_bytes as f64 / 1e6
+                );
             } else {
                 log::info!("合并写期间有新增量(世代前移),本轮不替换,下轮重试");
                 defer_stale_merge(state);
             }
-            // 节流起点按「尝试过 flush」推进:失败重试不密集化
+            // 退避锚点按「尝试过 flush」推进:失败重试不密集化
             *state.last_flush.lock_recover() = Instant::now();
             // 合并写的条目流/缓冲产物已释放;堆压力归还在 flush_lock 释放后
             // 由 flush 统一执行(见 flush 的块作用域)。
         }
         Err(e) => {
             log::error!("合并产物重载失败(保留增量态,下轮重试): {e}");
-            // 节流起点照推进 + 失败退避(I4):dirty 已超批量阈值时,失败重试
+            // 退避锚点照推进 + 失败退避(I4):dirty 已超批量阈值时,失败重试
             // 不得退化为消费循环逐轮密集全量重写。
             state.flush_failures.fetch_add(1, Ordering::Relaxed);
             *state.last_flush.lock_recover() = Instant::now();
@@ -1507,9 +1530,9 @@ fn swap_base_if_fresh(
 }
 
 /// 陈旧快照(放弃替换)的收尾:盘面已含本批快照增量(写的就是含增量态),
-/// 计入 dirty 的变更视为已落盘——清零让下次落盘等新变更积累(30k/120s)。
-/// 否则 dirty 恒过阈值使全量合并写背靠背密集重试,而写期间的新 diff 又使
-/// 世代前移,自激成风暴(P0 实测 23 次背靠背全量写的放大器之一)。
+/// 计入 dirty 的变更视为已落盘——清零让下次落盘等新变更积累(30k 阈值或
+/// Overlay 规模闸)。否则 dirty 恒过阈值使全量合并写背靠背密集重试,而写期间
+/// 的新 diff 又使世代前移,自激成风暴(P0 实测 23 次背靠背全量写的放大器之一)。
 fn defer_stale_merge(state: &EngineState) {
     state.dirty.store(0, Ordering::Relaxed);
     state.flush_failures.store(0, Ordering::Relaxed);
@@ -1592,7 +1615,7 @@ fn status_entry_count(state: &EngineState) -> u32 {
     }
 }
 
-/// 连续失败的重试退避(I4):5s、10s、20s、40s、80s、120s(封顶正常间隔)。
+/// 连续失败的重试退避(I4):5s、10s、20s、40s、80s、120s(封顶)。
 fn flush_retry_backoff(failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
@@ -1600,39 +1623,62 @@ fn flush_retry_backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(FLUSH_RETRY_MAX_SHIFT);
     FLUSH_RETRY_BASE
         .saturating_mul(1u32 << shift)
-        .min(FLUSH_INTERVAL)
+        .min(FLUSH_RETRY_BACKOFF_MAX)
 }
 
 fn should_flush(state: &EngineState) -> bool {
+    // 空闲快路径:消费循环每 150ms 走到这里,dirty 为 0 时只读一次原子计数,
+    // 不取 holder / last_flush 锁(重扫 swap、冷启动整份写盘持有 holder 写锁
+    // 时,空闲 tick 不应排队等它)。
     let dirty = state.dirty.load(Ordering::Relaxed);
     if dirty == 0 {
         return false;
     }
-    let last = *state.last_flush.lock_recover();
-    // I4:落盘连续失败时,阈值(dirty ≥ 30k)与 Overlay 规模闸都必须让位于
-    // 退避窗口——否则写失败不清 dirty,消费循环每 150ms 重试一次全量遍历。
-    let failures = state.flush_failures.load(Ordering::Relaxed);
-    if failures > 0 && last.elapsed() < flush_retry_backoff(failures) {
-        return false;
-    }
-    if dirty >= FLUSH_DIRTY_LIMIT || last.elapsed() >= FLUSH_INTERVAL {
-        return true;
-    }
-    // 规模闸:变更计数不高但 Overlay 已长大(整份 listing 收录的目录多)时,
-    // 同样立即合并,防单次增量无界增长。
-    overlay_over_limit(state)
+    // 锁顺序:先 overlay_over(holder 读锁)、后 last_flush,与 flush_merged 的
+    // holder → last_flush 同序;两把锁不得同时持有(guard 均为语句级临时量)。
+    let overlay_over = overlay_over_limit(state);
+    let since_last = state.last_flush.lock_recover().elapsed();
+    should_flush_with(
+        dirty,
+        state.flush_failures.load(Ordering::Relaxed),
+        since_last,
+        overlay_over,
+    )
 }
 
-/// Overlay 是否已超过常驻规模上限(条目数或三段 arena 字节)。
+/// 落盘判定(纯函数,便于钉优先级):dirty 0 短路 → 失败退避窗口 → 两道触发
+/// (累计变更达到阈值,或 Overlay 规模到上限)。失败退避优先于两道闸:写失败
+/// 不清 dirty,退避窗口内重试只会把消费循环钉在全量遍历上(I4)。
+fn should_flush_with(
+    dirty: u64,
+    failures: u32,
+    since_last_flush: Duration,
+    overlay_over: bool,
+) -> bool {
+    if dirty == 0 {
+        return false;
+    }
+    if failures > 0 && since_last_flush < flush_retry_backoff(failures) {
+        return false;
+    }
+    dirty >= FLUSH_DIRTY_LIMIT || overlay_over
+}
+
+/// Overlay 是否已达到常驻规模上限(条目数或三段 arena 字节)。
 fn overlay_over_limit(state: &EngineState) -> bool {
     let h = state.holder.read_fail_fast("holder");
     match &*h {
         IndexHolder::Overlaid(st) => {
             let (entries, arena_bytes) = st.overlay.footprint();
-            entries >= OVERLAY_FLUSH_ENTRIES || arena_bytes >= OVERLAY_FLUSH_BYTES
+            overlay_exceeds_limit(entries, arena_bytes)
         }
         _ => false,
     }
+}
+
+/// 规模闸判定:Overlay 条目数或三段 arena 字节任一到上限。
+fn overlay_exceeds_limit(entries: usize, arena_bytes: usize) -> bool {
+    entries >= OVERLAY_FLUSH_ENTRIES || arena_bytes >= OVERLAY_FLUSH_BYTES
 }
 
 /// 应用一批目录 diff,全部完成后推进已应用水位。
@@ -1727,7 +1773,7 @@ fn maybe_compact(state: &EngineState) {
     engine::malloc_pressure::release_heap_pressure();
 }
 
-/// 事件消费循环(重放与增量共用):批量 diff + 落盘节流 + 降级判定。
+/// 事件消费循环(重放与增量共用):批量 diff + 落盘判定 + 降级判定。
 /// 水位语义:接收(`seen_event_id`)与已应用(`applied_event_id`)分离,
 /// 落盘只取已应用水位(见 EngineState 字段注释)。
 #[allow(clippy::too_many_arguments)]
@@ -1795,11 +1841,13 @@ fn consume_events(
                         // 开始、有事件但丢前段),零事件判定覆盖不到,抽样 diff 暴露差异。
                         // 仅对「来自落盘索引的停机重放」有意义;首扫后索引是全新全量的,
                         // 抽样只白付开销(且首扫窗口变更本就由本轮重放覆盖)。
+                        // 重扫在途(判毒/抽样/启动触发):就绪由重扫线程置,抽样
+                        // 对旧索引白做 100 次目录 diff 还会把目录记进 rescan_dirty。
+                        if state.rescanning.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if replayed_from_disk && sampling_finds_gap(&state, &paths) {
                             continue; // 已转 degraded(后台重扫),完成后自行置 READY
-                        }
-                        if state.rescanning.load(Ordering::SeqCst) {
-                            continue; // 重扫在途(判毒/抽样触发):就绪由重扫线程置
                         }
                         state.set_state(state::READY);
                         flush(&state, &paths);
@@ -2074,6 +2122,9 @@ fn degrade_and_rescan(state: &EngineState, paths: &DaemonPaths, wait_for_lock: b
     // (实测 254MB)在此一次性归还内核。
     engine::malloc_pressure::release_heap_pressure();
     state.set_state(state::READY);
+    // 全量重扫收尾:扫描产物已落盘,盘面即真相,恢复结束。(运行期重扫清一个
+    // 已是 false 的标志无副作用;此处覆盖启动重扫的置位。)
+    state.recovery_pending.store(false, Ordering::SeqCst);
     *state.last_rescan.lock_recover() = Some(Instant::now());
     log::info!(
         "重扫完成(条目数: {:?})",
@@ -2441,8 +2492,18 @@ fn handle_diff_error(
     }
 }
 
+/// 启动即全量重扫的判定:上次会话未正常收尾,或落盘索引水位为 0。
+///
+/// 水位 0 只出现在首扫被 stop 打断的半成品上(正常索引的水位取自扫描前的全局
+/// 事件 ID):这类索引不完整,`is_replay` 又为 false,没有路径把状态置为就绪。
+/// 假设:首扫水位取自 `FSEventsGetCurrentEventId()`,正常系统不为 0;若某环境
+/// 返回 0,完整索引也会多扫一次——只多扫,不丢数据。
+fn needs_startup_rescan(unclean: bool, last_event_id: u64) -> bool {
+    unclean || last_event_id == 0
+}
+
 /// 冷启动编排(独立线程):有索引 → 直挂 Shared 秒开(零物化)→ 重放;无/损坏 → 首扫。
-fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
+fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Result<()> {
     // serve 已在接受连接前完成加载/迁移；此处只取快照，避免重读覆盖并发偏好写。
     let cfg = state.cfg.lock_recover().clone();
     // 外接卷(external-volumes):挂载中的期望卷并入初始 roots——落盘索引路径
@@ -2460,8 +2521,11 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
         .map(|n| n.get())
         .unwrap_or(8);
 
-    // (建流起点水位, 是否来自落盘索引的停机重放——首扫无需抽样对拍)
-    let (last_event_id, replayed_from_disk) = match persist::load_mmap(&paths.index_file()) {
+    // (建流起点水位, 是否来自落盘索引的停机重放——首扫无需抽样对拍,
+    //  本次启动是否 spawn 了恢复重扫(启动重扫或判毒重扫))
+    let (last_event_id, replayed_from_disk, recovery_spawned) = match persist::load_mmap(
+        &paths.index_file(),
+    ) {
         Ok(view) => {
             let last_id = view.meta.last_event_id;
             let built = view.meta.built_at;
@@ -2476,12 +2540,17 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
             // 反复收编(实机 churn 十余分钟)。判毒即后台全量重扫(重扫期间旧
             // Base 仍可查,产物就位后原子换基)。
             let (missing, sampled) = index_path_missing_sample(view.as_ref());
+            // 本次启动是否 spawn 了恢复重扫(启动重扫或判毒重扫之一)。两者共用
+            // `recovery_pending` 的收敛判据:此处置位仅用于决定装载完成后是否
+            // 提前清零,真正的清零由 degrade_and_rescan 收尾做。
+            let mut rescan_spawned = false;
             if is_poison_sample(missing, sampled) {
                 log::warn!(
                     "索引健全性抽检: {missing}/{sampled} 条路径不存在,判索引中毒(历史版本产物),转全量重扫彻底重建"
                 );
                 state.set_state(state::DEGRADED);
                 spawn_rescan(&state, &paths);
+                rescan_spawned = true;
             }
             *state.holder.write_fail_fast("holder") = IndexHolder::Shared(view);
             state.set_state(state::RECONCILING);
@@ -2490,7 +2559,21 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
             // 落盘索引不重扫,脏卷条目无自然消亡机制,必须在建流/就绪前清掉。
             // (有待清卷时内部按需转可变;无卷变更则保持 Shared 常驻。)
             volumes::purge_unmounted(&state, &paths, &desired_set);
-            (last_id, true)
+            // 上次会话未正常收尾,或盘面水位为 0:后台全量重扫。放在挂载视图与
+            // 启动清除之后——重扫产物替换 holder 时不会再被旧视图或清除结果
+            // 覆盖。重扫期间旧索引可查,rescan_floor 之后的变更照常 diff;
+            // HistoryDone 的就绪判定看到 rescanning 即交给重扫线程。
+            let trigger = needs_startup_rescan(unclean, last_id);
+            if trigger {
+                log::info!("启动转全量重扫(unclean={unclean} since={last_id})");
+                state.set_state(state::DEGRADED);
+                // 判毒分支已 spawn 时不再重复:两轮全量重扫串行白付一次扫描。
+                if !rescan_spawned {
+                    spawn_rescan(&state, &paths);
+                }
+                rescan_spawned = true;
+            }
+            (last_id, true, rescan_spawned)
         }
         Err(e) => {
             log::info!("无可用落盘索引({e}),首扫建索引");
@@ -2531,7 +2614,7 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
             flush(&state, &paths);
             state.set_state(state::READY);
             // 从扫描前水位重放:补齐扫描窗口变更,追平后转纯实时
-            (water, false)
+            (water, false, false)
         }
     };
 
@@ -2542,13 +2625,14 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
         .collect();
     // 会话边界行:日志带时间戳后,靠这一行切分「哪段属于哪次启动、重放自哪个水位」。
     log::info!(
-        "daemon 启动: pid={} version={} data_dir={} roots={:?} since={} replayed_from_disk={}",
+        "daemon 启动: pid={} version={} data_dir={} roots={:?} since={} replayed_from_disk={} unclean={}",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
         paths.data_dir.display(),
         roots_str,
         last_event_id,
         replayed_from_disk,
+        unclean,
     );
     let (stream, rx) = match fsevents::start_stream(
         &roots_str.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -2567,7 +2651,10 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
         }
     };
     let is_replay = last_event_id != fsevents::SINCE_NOW && last_event_id != 0;
-    if is_replay {
+    // 启动恢复重扫(启动重扫或判毒重扫)在途时保持 DEGRADED:状态由重扫线程
+    // 收尾置 READY(设计 §3 进 degraded、重扫完成 → 就绪);否则本次启动会以
+    // 「补齐中」显示整个重扫过程。
+    if is_replay && !recovery_spawned {
         state.set_state(state::RECONCILING);
     }
     let st = state.clone();
@@ -2590,6 +2677,12 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths) -> Result<()> {
         let st = state.clone();
         let p = paths.clone();
         spawn_guarded("volume-monitor", move || volumes::monitor_loop(st, p));
+    }
+    // 本次启动未 spawn 任何恢复重扫(干净收尾且水位非 0、或首扫刚完成):装载
+    // 即完成,盘面即真相,恢复结束。有重扫在途时保持置位,由 degrade_and_rescan
+    // 的收尾清零(建流失败的早退分支同样不清:它 spawn 的重扫尚未完成)。
+    if !recovery_spawned {
+        state.recovery_pending.store(false, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -2773,18 +2866,13 @@ fn dispatch(req: Request, state: &Arc<EngineState>, paths: &DaemonPaths) -> Resp
         Request::Ping { .. } => Response::Pong,
         Request::Stop { .. } => {
             state.stopping.store(true, Ordering::SeqCst);
-            // C3:Stop 落盘与重扫串行(rescan_lock → flush_lock,与
-            // degrade_and_rescan 同序)。重扫在途时,新 Base 已按 floor 落盘但
-            // 窗口事件尚在 rescan_dirty 待重放 / 待合并;此刻 persist_final 可能
-            // 把「扫描产物 + 超前 applied 水位」写进盘面(或反之),留下重启后
-            // 无法自愈的缺口。等一整轮重扫(含重放与最终 flush)结束再落盘。
-            let _rescan = acquire_rescan_blocking(&state.rescan_lock);
-            // 最终落盘完成后才响应(契约:响应即落盘已保证);落盘失败如实 ok=false
-            let (ok, n) = persist_final(state, paths);
-            let _ = std::fs::remove_file(paths.socket());
+            // 收尾序列与 SIGTERM/SIGINT 共用:等在途重扫 → 最终落盘 → 清会话
+            // 标记 → 删 socket。最终落盘完成后才响应(契约:响应即落盘已保证);
+            // 落盘失败如实 ok=false。
+            let (ok, final_entry_count) = shutdown::shutdown_persist(state, paths);
             Response::Stop {
                 ok,
-                final_entry_count: n,
+                final_entry_count,
             }
         }
         Request::ExcludeList { .. } => Response::Exclude {
@@ -3029,7 +3117,28 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| default_hook(info)));
     }));
     let listener = bind_single_instance(&paths.socket())?;
+    // 会话标记:单实例成立(绑定成功)后立即写,早于任何索引变更。标记在上次
+    // 会话结束时仍在 = 上次未正常收尾(崩溃/强杀/断电),盘面索引可能滞后,
+    // 冷启动后台全量重扫。写失败只告警:识别不了异常退出时恢复退化为重放。
+    let unclean = match session::previous(&paths) {
+        Some(prev) => {
+            log::warn!(
+                "上次会话未正常收尾(pid={:?} started_at={:?}):落盘索引可能滞后,转全量重扫",
+                prev.pid,
+                prev.started_at
+            );
+            true
+        }
+        None => false,
+    };
+    if let Err(e) = session::begin(&paths) {
+        log::warn!("写入会话标记失败({e}):异常退出后将无法识别,恢复退化为重放");
+    }
+    shutdown::install_terminate_handlers();
     let state = Arc::new(EngineState::new());
+    // 从装载到启动重扫完成,盘面都不可信:置恢复未完成,收尾在此窗口内不得
+    // 落盘/清标记(cold_start 确认无需重扫、或全量重扫收尾时清零)。
+    state.recovery_pending.store(true, Ordering::SeqCst);
     // 接受连接前完成配置读取/迁移：查询与偏好写都依赖 cfg，不能把 None/旧值
     // 暴露给冷启动窗口，也不能让 HiddenSet/reset 在迁移赋值前落地。
     *state.cfg.lock_recover() =
@@ -3038,11 +3147,13 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
         let st = state.clone();
         let p = paths.clone();
         spawn_guarded("cold-start", move || {
-            if let Err(e) = cold_start(st, p) {
+            if let Err(e) = cold_start(st, p, unclean) {
                 log::error!("冷启动失败: {e:#}");
             }
         });
     }
+    // 终止信号监视线程:信号到达后走与 Stop 请求相同的收尾序列再退出。
+    shutdown::spawn_terminate_watcher(state.clone(), paths.clone());
     // 不在 stopping 时 break:Stop 的最终落盘在连接线程里同步进行,主循环若因
     // 探测连接恰好到达而 break → serve 返回 → 进程退出会截断 persist_final
     // (索引落盘丢失、Stop 应答写不出去)。退出统一由**处理 Stop 的线程**在
@@ -4430,13 +4541,102 @@ mod tests {
 
     // ---------- T4:flush 合并写 + P0 替换段迁移 ----------
 
-    /// 节流常量钉(T4 放宽,memory-footprint tech.md §4.3):落盘不再承担内存
-    /// 压力缓解(mmap Base 兜底 A1),放宽到 120s/30k 减少全量重写与 remap 频率。
-    /// 突变「改回 30s/10k」或「注释与值脱节」此测必红。
+    // ---------- flush-on-demand:落盘不按时间触发 ----------
+
+    /// flush-on-demand:运行期只有变更量或 Overlay 规模到阈值才落盘。单次合并
+    /// 落盘重写整份索引(135 万条 ≈ 297MB,写两遍),按时间触发时实机两天写 94GB。
+    /// 突变「恢复 `last.elapsed() >= 间隔` 条件」→ 本测红。
     #[test]
-    fn flush_throttle_constants_match_spec() {
-        assert_eq!(FLUSH_INTERVAL, Duration::from_secs(120), "间隔 30s→120s");
+    fn elapsed_time_alone_never_triggers_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(EngineState::new());
+        let mut idx = Index::new();
+        idx.insert(dir.path().to_string_lossy().as_ref(), NO_PARENT, true);
+        *state.holder.write_fail_fast("holder") = IndexHolder::Overlaid(Box::new(OverlaidState {
+            base: BaseRef::Heap(idx),
+            overlay: engine::overlay::Overlay::new(),
+        }));
+        state.dirty.store(1, Ordering::Relaxed);
+        *state.last_flush.lock_recover() = Instant::now() - Duration::from_secs(24 * 3600);
+
+        assert!(
+            !should_flush(&state),
+            "距上次落盘一天但只有 1 条变更:不得触发整份索引重写"
+        );
+    }
+
+    /// 变更阈值钉(T4 放宽,memory-footprint tech.md §4.3):10k→30k。
+    #[test]
+    fn flush_triggers_at_dirty_limit() {
         assert_eq!(FLUSH_DIRTY_LIMIT, 30_000, "条数 10k→30k");
+        let state = Arc::new(EngineState::new());
+        state.dirty.store(FLUSH_DIRTY_LIMIT, Ordering::Relaxed);
+        assert!(should_flush(&state), "dirty 达阈值应触发");
+    }
+
+    /// 启动重扫判定:异常退出(标记在)或水位 0 都要重扫;两者皆无只重放。
+    /// 突变「去掉 `last_event_id == 0`」→ 第二条断言红。
+    #[test]
+    fn startup_rescan_on_unclean_session_or_zero_watermark() {
+        assert!(needs_startup_rescan(true, 1_000));
+        assert!(
+            needs_startup_rescan(false, 0),
+            "水位 0 = 首扫被打断的半成品"
+        );
+        assert!(
+            !needs_startup_rescan(false, 1_000),
+            "干净收尾 + 有效水位:只重放"
+        );
+    }
+
+    /// Overlay 规模闸:条目数或 arena 字节任一到上限即触发。
+    /// 突变「把 `>=` 改成 `>`」或「去掉任一条件」→ 本测红。
+    #[test]
+    fn overlay_size_gate_triggers_at_either_limit() {
+        assert!(!overlay_exceeds_limit(
+            OVERLAY_FLUSH_ENTRIES - 1,
+            OVERLAY_FLUSH_BYTES - 1
+        ));
+        assert!(overlay_exceeds_limit(OVERLAY_FLUSH_ENTRIES, 0));
+        assert!(overlay_exceeds_limit(0, OVERLAY_FLUSH_BYTES));
+    }
+
+    /// should_flush 的优先级:dirty 0 短路 → 失败退避窗口 → 两道触发。
+    /// 突变「去掉 overlay 闸」「退避让位于两道闸」「dirty 0 不再短路」→ 对应断言红。
+    #[test]
+    fn should_flush_priorities_cover_overlay_gate_and_backoff() {
+        let long_ago = Duration::from_secs(3600);
+        assert!(
+            !should_flush_with(0, 0, long_ago, true),
+            "dirty 0:Overlay 超限也不落盘"
+        );
+        assert!(
+            !should_flush_with(1, 0, long_ago, false),
+            "两道闸都未到:不落盘"
+        );
+        assert!(
+            should_flush_with(1, 0, long_ago, true),
+            "变更少但 Overlay 超限:落盘"
+        );
+        assert!(
+            should_flush_with(FLUSH_DIRTY_LIMIT, 0, long_ago, false),
+            "变更达到阈值:落盘"
+        );
+        assert!(
+            !should_flush_with(FLUSH_DIRTY_LIMIT, 1, Duration::from_secs(1), true),
+            "退避窗口内:两道闸都不得触发"
+        );
+    }
+
+    /// 退避封顶 120s:5s、10s、20s、40s、80s、120s、120s……
+    /// 突变「去掉 `.min(FLUSH_RETRY_BACKOFF_MAX)`」→ 末两条断言红。
+    #[test]
+    fn flush_retry_backoff_caps_at_backoff_max() {
+        assert_eq!(flush_retry_backoff(0), Duration::ZERO);
+        assert_eq!(flush_retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(flush_retry_backoff(5), Duration::from_secs(80));
+        assert_eq!(flush_retry_backoff(6), Duration::from_secs(120));
+        assert_eq!(flush_retry_backoff(7), Duration::from_secs(120));
     }
 
     /// P0 替换段迁移钉(T4):重扫替换段必须「直写落盘 → remap mmap Base → 清
@@ -5552,7 +5752,7 @@ mod tests {
 
     // ---------- I4:落盘失败退避 ----------
 
-    /// I4:落盘失败必须推进节流并计入失败次数(指数退避);否则 dirty 恒 ≥ 阈值
+    /// I4:落盘失败必须推进退避锚点并计入失败次数(指数退避);否则 dirty 恒 ≥ 阈值
     /// 时消费循环每 150ms 重试全量遍历 + 写盘。
     /// 突变「失败分支不推进 last_flush / 不累计失败」→ 首轮失败后 should_flush
     /// 仍为 true,本测红。

@@ -1066,7 +1066,11 @@ impl ResultsState {
             engine_launcher::set_expected_running(true);
             let t0 = Instant::now();
             match client::stop(&paths) {
-                Ok(n) => log::info!("重启引擎:已停 daemon(最终 {n} 条)"),
+                Ok(outcome) => log::info!(
+                    "重启引擎:已停 daemon(最终 {} 条,persisted={})",
+                    outcome.final_entry_count,
+                    outcome.persisted
+                ),
                 Err(err) => log::info!("重启引擎:停止跳过({err})"),
             }
             let outcome = match engine_launcher::ensure_engine(&paths) {
@@ -4751,8 +4755,11 @@ mod tests {
         println!("[实机] 缺口面板展开:{} 行 + 余 {rest}", rows.len());
 
         // 4) 离线:停 daemon → 重查(直读落盘索引)→ 离线文案带生成时刻(§7)
-        let n = client::stop(&paths).expect("stop daemon");
-        println!("[实机] daemon 已停(最终 {n} 条),进入离线直读");
+        let outcome = client::stop(&paths).expect("stop daemon");
+        println!(
+            "[实机] daemon 已停(最终 {} 条,persisted={}),进入离线直读",
+            outcome.final_entry_count, outcome.persisted
+        );
         h.st.set_query("report");
         h.settle();
         assert!(

@@ -47,6 +47,11 @@ impl DaemonPaths {
     pub fn stop_intent_file(&self) -> PathBuf {
         self.data_dir.join("daemon.stop-intent")
     }
+    /// 会话标记:daemon 运行期间存在,最终落盘成功后删除。启动时仍存在 = 上次
+    /// 未正常收尾(崩溃/强杀/断电),盘面索引可能滞后。
+    pub fn running_marker_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.running")
+    }
 }
 
 /// 连接 daemon;连不上返回 None(调用方据此走离线降级)。
@@ -443,8 +448,18 @@ pub fn offline_status(paths: &DaemonPaths) -> Result<StatusOutcome, StatusError>
     }
 }
 
-/// 停止 daemon,返回最终条目数;落盘失败如实报错。
-pub fn stop(paths: &DaemonPaths) -> Result<u32> {
+/// `stop` 的结果。`Stop` 响应即进程退出的承诺不变;`persisted = false` 表示
+/// 最终快照未写入(启动恢复未完成、卷操作在途或落盘失败),下次启动会自动重扫。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopOutcome {
+    pub persisted: bool,
+    pub final_entry_count: u32,
+}
+
+/// 停止 daemon。连接/协议错误返回 Err;daemon 已停止但最终落盘未完成时返回
+/// `Ok(StopOutcome { persisted: false, .. })`——服务已停止是既成事实,调用方
+/// (CLI 的 stop-intent、GUI 的期望态)必须据此决定后续行为。
+pub fn stop(paths: &DaemonPaths) -> Result<StopOutcome> {
     let Some(mut s) = connect(paths) else {
         bail!("daemon 未在运行(无需停止)");
     };
@@ -455,12 +470,12 @@ pub fn stop(paths: &DaemonPaths) -> Result<u32> {
         },
     )?)? {
         Response::Stop {
-            ok: true,
+            ok,
             final_entry_count,
-        } => Ok(final_entry_count),
-        Response::Stop { ok: false, .. } => {
-            bail!("daemon 已停止,但最终落盘失败(详情见数据目录 daemon.log)")
-        }
+        } => Ok(StopOutcome {
+            persisted: ok,
+            final_entry_count,
+        }),
         other => bail!("意外响应: {other:?}"),
     }
 }
@@ -717,6 +732,21 @@ mod tests {
     fn ping_false_on_error_response() {
         let (paths, _h) = stub_daemon(br#"{"msg":"error","code":"version","message":"bad"}"#);
         assert!(!ping(&paths));
+    }
+
+    /// `Stop` 应答 ok=false 表示 daemon 已停止但最终落盘未完成:这是既成事实,
+    /// `stop` 须返回 `persisted: false` 而不是 Err(调用方据此仍写 stop-intent)。
+    /// 突变「把 ok=false 当 Err」→ 本测红。
+    #[test]
+    fn stop_reports_unpersisted_as_outcome_not_error() {
+        let (paths, _h) = stub_daemon(br#"{"msg":"stop","ok":false,"final_entry_count":7}"#);
+        assert_eq!(
+            stop(&paths).unwrap(),
+            StopOutcome {
+                persisted: false,
+                final_entry_count: 7,
+            }
+        );
     }
 
     /// 桩 daemon 变体:捕获请求体(供线路三态断言)。

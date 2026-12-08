@@ -52,6 +52,7 @@ GUI 平台层（ADR-8，改动前先读 `docs/specs/v2-ui/tech.md`）：悬浮�
 - FSEvents 流拆除（Stop/Invalidate/Release）必须在流所属 runloop 线程执行——跨线程 Invalidate 实测 SIGTRAP。
 - `/tmp` 是符号链接：daemon 的 dir_map 键与事件路径经 canonicalize 对齐。
 - 重放追平：HistoryDone 标记前强制 drain 全部 pending 事件再置「就绪」，否则就绪早于索引追上。
+- 落盘无定时器：`should_flush` 只看累计变更与 Overlay 规模；异常退出靠会话标记 `daemon.running`（启动写、最终落盘成功后删）识别，下次启动全量重扫。新增落盘路径不得引入时间条件。
 - 新目录事件可能先于其父目录 diff 到达：`diff_one` 的补链逻辑（逐级向下）不得简化回直查。
 
 ## 测试纪律

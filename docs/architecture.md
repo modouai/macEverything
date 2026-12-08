@@ -97,7 +97,7 @@ path_offsets:  [(u32,u32)] 按条目号全量对齐(目录真值,其余占位)
 FSEvents 回调(专用线程 runloop)
    └─ 事件路径 → 父目录 → DirBatcher(100ms 静默窗去重)
         └─ drain → 每目录 apply_dir_diff(读磁盘 vs 索引,增/删/改名)
-             ├─ 变更计数 → 落盘节流(30s 或 1 万条 → 快照)
+             ├─ 变更计数 / Overlay 规模 → 达阈值才合并落盘(无定时落盘)
              └─ 新目录 → dir_map 局部更新
 ```
 
@@ -129,6 +129,7 @@ App 需要与 CLI 同款协议与客户端行为(连接 / 按需 stat / 离线�
 - **合成视图**:两段稠密拼接(base 全段 + overlay 全段),`entry_segments` 契约要求有序无缝覆盖 0..N−1;`parent_idx` 负责 overlay 号 → 合成号重映射(query 的 dir_hits 按下标消费)。
 - **换 Base 必重建 dir_map**:flush/重扫替换 holder 后立即 `rebuild_dir_map`(原子安装:同一 holder 写锁内提交 holder+map)——漏做会让旧号命中新索引无关条目,产生副本风暴(实测 23 次背靠背合并 flush、索引 2.4M 条膨胀、daemon 挂起)。
 - **腐化自愈**:合并写遇到账本腐化(死父/未留存父)拒绝写出并触发全量重扫(ADR-5 一致性闸门的延伸);启动时按采样判毒(ENOENT 占比 >20%)主动重扫。
+- **落盘不按时间触发**(flush-on-demand):单次合并落盘把整份索引写两遍,定时触发的写入量与运行时长成正比。运行期只由变更量(3 万条)与 Overlay 规模闸触发;异常退出靠会话标记 `daemon.running` 识别,下次启动全量重扫。
 
 ### ADR-8:悬浮条 = eframe/egui 单栈 + 运行期 NSPanel 改类
 
@@ -171,8 +172,9 @@ App 需要与 CLI 同款协议与客户端行为(连接 / 按需 stat / 离线�
 ### 冷启动(有落盘索引)
 
 ```
-load_mmap 校验 → Shared 视图(立即可查)→ 后台物化(拷贝为可变 Index)
-  → 建 dir_map → 建流(since = last_event_id)→ 重放(状态「补齐中」)
+load_mmap 校验 → Shared 视图(立即可查)→ 建 dir_map → 清未挂载卷
+  → [会话标记在 / 水位为 0 → 后台全量重扫(degraded)]
+  → 建流(since = last_event_id)→ 重放(状态「补齐中」)
   → HistoryDone → 追平(状态「就绪」)+ 落盘一次
 ```
 
@@ -192,8 +194,8 @@ load_mmap 校验 → Shared 视图(立即可查)→ 后台物化(拷贝为可变
 ### 进程模型
 
 - 单实例:socket 绑定 `EADDRINUSE` → connect 探测——连得上 = 已在运行;拒连 = 崩溃残留 stale socket,unlink 重绑。
-- `start` 后台化(spawn 自身脱离终端);`stop` 经 socket 消息触发,**最终落盘完成后才响应**。
-- 日志:stderr + 数据目录 `daemon.log`;每行带本地时间戳(`YYYY-MM-DD HH:MM:SS.mmm`);文件超 5MB 轮转,保留 3 份;完全相同的消息 10s 内折叠计数,目录级/连接级错误按 60s 键控限频;每次启动写一行会话边界(pid/版本/数据目录/根/水位),事件流每 60s 汇总一行 events/drops(按丢弃位分列)。空闲 CPU 0%(纯事件驱动,无定时器)。
+- `start` 后台化(spawn 自身脱离终端);`stop` 经 socket 消息触发,**最终落盘完成后才响应**。SIGTERM/SIGINT 由监视线程转调同一条收尾路径(`shutdown::shutdown_persist`:等在途重扫 → 最终落盘 → 清会话标记 `daemon.running` → 删 socket);恢复未完成或卷操作在途时收尾不落盘、保留标记。
+- 日志:stderr + 数据目录 `daemon.log`;每行带本地时间戳(`YYYY-MM-DD HH:MM:SS.mmm`);文件超 5MB 轮转,保留 3 份;完全相同的消息 10s 内折叠计数,目录级/连接级错误按 60s 键控限频;每次启动写一行会话边界(pid/版本/数据目录/根/水位),事件流每 60s 汇总一行 events/drops(按丢弃位分列)。空闲 CPU ≈0%(事件驱动;消费循环每 150ms、终止信号监视线程每 200ms 醒一次,只检查内存标志)。
 
 ### IPC 契约
 

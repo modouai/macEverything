@@ -72,7 +72,7 @@ phys_footprint 口径关键事实：**clean file-backed 页不计入**。这是 
 - **负缓存失效语义**：进程内存活，重启清零——用户补授权限（完全磁盘访问）后重启 daemon 即自动重新索引；gaps 清单中提示「重启后生效」。不做运行期探活（权限恢复无事件信号，轮询徒增 IO）。
 - gaps 条目格式复用 `invalid_roots_gaps` 的 `Gap { path, reason }`，reason 注明 errno 文案；status 已有 gaps 展示能力，无新协议面。去重上限 256 条。
 - `diff_one` 补链路径（daemon.rs:445-469）同样受益：ENOENT 摘除后 `map` miss 不再对死目录补链；EPERM 负缓存使补链遇到的权限目录零开销跳过。
-- 变更量计入 `dirty`，由既有落盘节流自然刷盘。
+- 变更量计入 `dirty`，达到累计阈值（3 万条）或 Overlay 规模闸时合并落盘（2026-12-08 起无定时落盘，见 v1-core tech.md「落盘节流」）。
 
 **验收锚点**：A4（日志增速）；`.Trash` 类路径零重复刷屏。
 
@@ -163,7 +163,7 @@ struct Overlay {
 
 - flush 逻辑不变（全量布局镜像写 index.bin）：合成视图一次性物化写出——实现为「Base + Overlay 顺序遍历产出写侧条目流」，复用现有 `persist` 写侧。
 - 写毕 → 新 `Mmap` → `holder` 写锁内替换 `SharedView`、清 Overlay → 旧 mmap drop。全程在 `flush_lock` 串行域内（沿用既有锁纪律）。
-- **节流参数放宽**：落盘不再承担内存压力缓解职责，`FLUSH_INTERVAL` 30s→120s、`FLUSH_DIRTY_LIMIT` 10k→30k（减少 113MB 全量重写与 remap 频率）；停机 flush 时机不变。
+- **节流参数**：`FLUSH_DIRTY_LIMIT` 10k→30k（减少 113MB 全量重写与 remap 频率）；停机 flush 时机不变。2026-12-08（flush-on-demand）起定时落盘取消，`FLUSH_INTERVAL` 不再存在，运行期只由累计变更与 Overlay 规模闸触发。
 - 增量窗口内的崩溃恢复不变：水位语义（applied ≤ 内容）不受 Overlay 影响，重启重放覆盖未落盘变更。
 
 **接口改造范围（评审补充，plan 工期依据）**——合成视图无法以现有签名零侵入实现：
