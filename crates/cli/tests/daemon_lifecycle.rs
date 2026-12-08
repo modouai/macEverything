@@ -308,3 +308,32 @@ fn sigterm_persists_then_clears_marker() {
         "停止前的变更应已落盘,离线可查"
     );
 }
+
+/// 运行期不按时间落盘:有未落盘变更、等待超过原 120s 间隔,盘面索引不被重写。
+/// 单元钉 `elapsed_time_alone_never_triggers_flush` 是同一突变的快速版本。
+#[test]
+#[ignore]
+fn pending_change_does_not_flush_by_time() {
+    let inst = Instance::new();
+    let mut child = inst.start();
+    inst.wait_ready(Duration::from_secs(30));
+    // 启动补放完成后有一次落盘,等它写完再取基线
+    std::thread::sleep(Duration::from_secs(1));
+    let mtime_before = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+    std::fs::write(inst.tree.path().join("docs").join("定时探针.txt"), b"").unwrap();
+    inst.wait_found("定时探针", Duration::from_secs(10));
+
+    std::thread::sleep(Duration::from_secs(130));
+
+    let mtime_after = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "130s 内只有少量变更:不应重写 index.bin"
+    );
+    assert!(inst.marker().exists(), "运行期间会话标记应保留");
+    let status = stop_by_sigterm(&mut child);
+    assert!(
+        status.success(),
+        "SIGTERM 后应以退出码 0 退出,实际 {status}"
+    );
+}
