@@ -1356,6 +1356,7 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
             ctx.request_repaint_of(viewport_id());
         }
         SettingsAction::SetAutoCheck(enabled) => apply_auto_check(shared, ctx, enabled),
+        SettingsAction::OpenStarPage => apply_open_star_page(),
         SettingsAction::SetPanelAssist(enabled) => {
             let current = lock_shared(shared).settings.file.save_panel_assist;
             if panel_assist_requires_confirm(current, enabled) {
@@ -1857,6 +1858,13 @@ fn apply_auto_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: b
     }
     log::info!("启动时自动检查更新 → {enabled}");
     ctx.request_repaint_of(viewport_id());
+}
+
+/// 打开 GitHub 仓库页（关于页标星引导按钮）：失败只记日志（非关键路径）。
+fn apply_open_star_page() {
+    if let Err(err) = crate::update::open_star_page() {
+        log::warn!("打开 GitHub 仓库失败: {err}");
+    }
 }
 
 /// 保存面板助手开关：立即落共享态并写盘；失败仅内联留痕，不回退开关。

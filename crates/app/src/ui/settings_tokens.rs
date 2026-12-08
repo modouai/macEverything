@@ -84,6 +84,12 @@ pub struct SettingsPalette {
     /// `FullWindowPalette::error_text` 同源——同一错误红在同类底上取同值）。
     /// 字号保存失败 / 自启切换失败的行内错误消费。
     pub error_text: egui::Color32,
+    /// 「关于」页 GitHub 标星引导：强调卡底（暖色）。
+    pub star_banner_fill: egui::Color32,
+    /// 标星引导卡 1px 描边（暖色低透明）。
+    pub star_border: egui::Color32,
+    /// 标星图标（暖黄，两主题同值）。
+    pub star_icon: egui::Color32,
 }
 
 pub fn dark() -> SettingsPalette {
@@ -111,6 +117,9 @@ pub fn dark() -> SettingsPalette {
         dir_path: c(0xE4E7EBFF),
         remove_icon: c(0x8B929AFF),
         error_text: c(0xF87171FF),
+        star_banner_fill: c(0xF5A6231F),
+        star_border: c(0xF5A62352),
+        star_icon: c(0xF5A623FF),
     }
 }
 
@@ -139,6 +148,9 @@ pub fn light() -> SettingsPalette {
         dir_path: c(0x1F242BFF),
         remove_icon: c(0x6B7280FF),
         error_text: c(0xB91C1CFF),
+        star_banner_fill: c(0xFFF4E2FF),
+        star_border: c(0xF5A6234D),
+        star_icon: c(0xF5A623FF),
     }
 }
 
@@ -303,7 +315,7 @@ mod tests {
     /// 钉住：深/浅两套颜色与 §2.5 表逐项相等。
     #[test]
     fn settings_palette_matches_spec_table() {
-        let rows: [(egui::Color32, egui::Color32, u32, u32, &str); 21] = [
+        let rows: [(egui::Color32, egui::Color32, u32, u32, &str); 24] = [
             (
                 dark().window_fill,
                 light().window_fill,
@@ -450,6 +462,27 @@ mod tests {
                 0x0A84FF1A,
                 0x007AFF1A,
                 "标签选中底",
+            ),
+            (
+                dark().star_banner_fill,
+                light().star_banner_fill,
+                0xF5A6231F,
+                0xFFF4E2FF,
+                "标星引导底",
+            ),
+            (
+                dark().star_border,
+                light().star_border,
+                0xF5A62352,
+                0xF5A6234D,
+                "标星引导描边",
+            ),
+            (
+                dark().star_icon,
+                light().star_icon,
+                0xF5A623FF,
+                0xF5A623FF,
+                "标星图标",
             ),
         ];
         for (dark_val, light_val, dark_hex, light_hex, name) in rows {
