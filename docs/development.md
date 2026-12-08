@@ -91,6 +91,21 @@ touch /tmp/mce-dev/重放探针.txt
 HOME=/tmp/mce-dev MCE_ROOTS=/tmp/mce-dev ./target/release/macEverything start
 sleep 1 && HOME=/tmp/mce-dev ./target/release/macEverything query "重放探针"  # 重放补齐
 HOME=/tmp/mce-dev ./target/release/macEverything stop
+
+# SIGTERM = stop:先落盘再退出,会话标记删除(不靠 pgrep 定位,避免误杀真实引擎)
+DATA="/tmp/mce-dev/Library/Application Support/macEverything"
+PID=$(HOME=/tmp/mce-dev MCE_ROOTS=/tmp/mce-dev ./target/release/macEverything start | sed -n 's/.*pid \([0-9]*\).*/\1/p')
+touch /tmp/mce-dev/信号探针.txt && sleep 1
+kill -TERM "$PID" && sleep 1
+test ! -e "$DATA/daemon.running" && echo "sigterm: 标记已删"
+HOME=/tmp/mce-dev ./target/release/macEverything query "信号探针"   # 离线可查
+# kill -9:不落盘,标记保留;重启后自动全量重扫
+PID=$(HOME=/tmp/mce-dev MCE_ROOTS=/tmp/mce-dev ./target/release/macEverything start | sed -n 's/.*pid \([0-9]*\).*/\1/p')
+sleep 2 && kill -9 "$PID"
+test -e "$DATA/daemon.running" && echo "kill -9: 标记保留"
+HOME=/tmp/mce-dev MCE_ROOTS=/tmp/mce-dev ./target/release/macEverything start
+sleep 1 && HOME=/tmp/mce-dev ./target/release/macEverything status    # 重扫中 → 就绪
+HOME=/tmp/mce-dev ./target/release/macEverything stop
 ```
 
 ## 基准

@@ -68,6 +68,7 @@
 - **Decision**:engine 直调 FSEvents C API(经 `fsevent-sys` 绑定),自建 stream 生命周期管理;每次落盘把**已应用水位**(一批目录 diff 全部完成后推进的最大事件 ID)写入索引文件 header 的 `last_event_id`;daemon 重启后以 `last_event_id` 为 `sinceWhen` 创建流,重放停机窗口事件(走与实时事件同一条目录 diff 管线),收到 HistoryDone 标记即追平转纯实时。**spike 结论(2026-10-15)**:过旧 sinceWhen 行为 = 从保留窗口起点全量回放并正常收尾(since = 0、1、当前ID÷2、当前ID−10⁷ 四点行为一致,回放段末尾收到 HistoryDone,其后流正常转实时);可观测信号 = 无(MustScanSubDirs / UserDropped / KernelDropped / EventIdsWrapped 全程未出现);回退设计按纯保守判定器定稿——重放零事件且停机时长超阈值(默认 48h 可配置)触发全量重扫;重放异常直接重扫。
 - **Alternatives Considered**:继续用 notify + 全量重扫兜底(Rejected:浪费已知信息,重扫成本恒定不降);kqueue 自建事件源(Rejected:fd 预算撑不住全盘目录数);APFS 磁盘结构直读——即 mac 版 MFT(Rejected:FileVault 加密、SIP、格式无官方承诺随 macOS 版本漂移,风险收益完全失配,且只解决枚举不解决增量事件);「日志已滚动」信号判定器(Rejected:spike 证实信号不存在,无从订阅)。
 - **Consequences**:engine 引入 ~200 行 unsafe FFI,集中于 `fsevents.rs` 单文件;停机补齐从 O(全盘) 降为 O(停机变更);回退判定不依赖未证信号,保守判定器保证「禁止静默遗漏」。丢弃标记(事件风暴下 FSEvents 客户端队列溢出)的处置为**去抖重扫**:登记待命,事件安静 2s 后执行一次,持续风暴 60s 强制,触发后 30s 冷却;回调按事件计费,转换缓冲必须循环外复用(旧实现每事件 4KB 栈清零,10 万事件压力下实测丢弃 2 条,优化后 0 条)。
+- **补充(2026-12-08,flush-on-demand)**:重放只覆盖落盘水位之后的事件,水位之前的缺口(上次会话未落盘的变更)补不回来。daemon 运行期间保留会话标记 `daemon.running`,最终落盘成功后才删除;启动时标记仍在或落盘水位为 0 即全量重扫,不再依赖定时落盘缩短缺口;启动恢复未完成(`recovery_pending`)或卷操作在途时收尾不落盘、保留标记。
 - **spike 实测要点**(`crates/engine/examples/spike_fsevents.rs`,Apple Silicon + macOS 26,单卷验证):HistoryDone(flag 0x10)仅在 sinceWhen 为真实历史 ID 时出现,恒为回放段最后一条事件、flag 位只有 0x10、id 等于回放段最后事件 ID;SinceNow 建流不产生 HistoryDone——daemon 落盘的 last_event_id 恒为真实 ID,「收 HistoryDone 即追平」的设计成立。SinceNow 非精确切点:建流前发生、仍缓冲在 fseventsd 的变更会以大于当前 ID 的形式送达,故事件处理须幂等(目录 diff 天然幂等)。回放段事件 ID 非严格递增(同路径多事件合并、跨路径乱序),水位线必须取批内最大 ID。回放延迟随深度显著增长:since 取最近历史 ID 时回放段 13ms,since 取 0/1/当前ID÷2 等陈旧区时实测 4-14s(同深度各点波动大,首扫为主)。runloop 拆除(ScheduleWithRunLoop 自 macOS 13 标记 deprecated,仍可用)必须在流所调度的线程上执行,跨线程 Invalidate 实测 SIGTRAP。
 
 ### ADR-6 扫描器并行遍历(work-stealing)
@@ -126,7 +127,7 @@ macEverything/
 
 **停机重放**:daemon 启动 → mmap 加载读出 `last_event_id` → 以其为 `sinceWhen` 创建 FSEvents 流(ADR-5)→ 重放事件走与实时事件同一条目录 diff 管线 → 收到 HistoryDone 标记即追平,转纯实时。**不可用判定(spike 定稿,ADR-5)**:过旧 sinceWhen 无可观测信号,重放不可用认两路判定——①零事件且停机时长 > 阈值(默认 48h,配置项);②**抽样对拍**:追平后随机抽 100 个已索引目录做 diff,差异目录占比超 5% 判重放不可信(spike 证实过旧 sinceWhen 会「从保留窗口起点部分回放」,有事件但丢前段,零事件判定覆盖不到)。重放全程旧索引可查,状态「补齐中」;转重扫后状态「重扫中」。
 
-**落盘节流**:变更计数器;worker 每轮检查「距上次落盘 ≥ 30s 或累计 ≥ 10000 条」→ 触发快照线程;**落盘水位取「已应用水位」**(消费线程应用完一批目录 diff 后的最大事件 ID,与「接收水位」分离)——保证落盘水位 ≤ 索引内容对应的事件,「已收未应用」的变更重启后必被重放覆盖;退出/停止前强制排空 pending。快照走 `<file>.tmp` → fsync → rename。`stop` 经 socket 消息触发同一快照路径,响应在落盘完成后返回;SIGTERM 走同路径兜底。
+**落盘节流**:不按时间触发。累计变更 ≥ 30 000 条,或 Overlay 达到规模上限(150 000 条 / 32 MiB)→ 合并落盘;stop、SIGTERM/SIGINT、重扫收尾、卷挂载卸载、启动补放完成各自触发。**落盘水位取「已应用水位」**(消费线程应用完一批目录 diff 后的最大事件 ID,与「接收水位」分离)——保证落盘水位 ≤ 索引内容对应的事件,「已收未应用」的变更重启后必被重放覆盖;退出/停止前强制排空 pending。快照走 `<file>.tmp` → fsync → rename。`stop` 经 socket 消息触发同一快照路径,响应在落盘完成后返回;SIGTERM/SIGINT 由监视线程转调同一条收尾路径(`shutdown::shutdown_persist`)。单次合并落盘经溢写文件拼接,整份索引写两遍(135 万条 ≈ 297MB);按 120s 定时触发时实机 49.6 小时写 94GB,故取消定时。异常退出后盘面索引的滞后由会话标记 `daemon.running` 识别:启动时标记仍在或落盘水位为 0 即后台全量重扫。收尾时若启动恢复未完成(`recovery_pending`)或卷操作在途(`volume_op_depth` / 卷扫描闸门),不落盘、保留标记,由下次启动重扫——运行期挂载的卷不会在下次启动自动重扫,半卷落盘会永久缺失。
 
 **冷启动**:`start` → persist 校验 magic/version → mmap → `IndexView::Shared` 立即可查 → 后台线程物化 `IndexView::Mutable`(从 mmap 拷贝)→ 物化完成即启动停机重放(sinceWhen = last_event_id,ADR-5)→ 重放毕重落盘并保持 `Mutable`;重放不可用才走全量重扫。查询代码只面对 `&[Entry] + &[u8]`,两视图同构,无分支扩散。**首扫流式**(product 场景 2):无落盘索引时先挂「仅含根」的可变索引,遍历与聚合分离(collect_records → 按 50k/批 apply_records),批间释放写锁——首扫期间 query 返回已扫部分、status 可见进度;首扫水位在扫描**之前**取,建流后重放补齐扫描窗口变更。
 
@@ -192,6 +193,7 @@ socket 路径:`~/Library/Application Support/macEverything/daemon.sock`,权限 0
 | socket 被第三方连接 | 0600 权限 + 数据目录内路径;协议无写操作,风险面仅查询 |
 | 基准数字不可复现(SSD 缓存热) | 基准脚本:同一树跑 3 轮取中位,输出注明热缓存;合成树每次重建于临时目录 |
 | 停机丢增量(补齐窗口) | 产品语义已接受(场景 1):秒开旧数据 + 重放补齐,补齐完成前 status 如实显示 reconciling;零事件长停机由保守判定器强制转重扫,杜绝静默遗漏 |
+| 异常退出后盘面索引滞后(取消定时落盘) | 会话标记 `daemon.running`(启动写、最终落盘成功后删);启动时标记在或水位为 0 → 后台全量重扫;进程级测试覆盖 SIGTERM、`kill -9`、水位 0 三条路径 |
 
 ## 测试与验证
 
