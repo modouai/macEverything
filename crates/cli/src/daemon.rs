@@ -185,7 +185,7 @@ pub const REPLAY_DOWNTIME_THRESHOLD_SECS: u64 = 48 * 3600;
 /// 49.6 小时写 94GB。异常退出后盘面的滞后由会话标记识别并全量重扫(见
 /// `session`),不靠定时落盘缩短重放窗口。
 ///
-/// 累计变更超过此条数 → 立即触发快照。
+/// 累计变更达到此条数 → 立即触发快照。
 const FLUSH_DIRTY_LIMIT: u64 = 30_000;
 /// 落盘失败后的重试退避基值(I4):连续失败按 5s、10s、20s…… 指数退避,上限
 /// `FLUSH_RETRY_BACKOFF_MAX`。没有它时 `dirty >= FLUSH_DIRTY_LIMIT` 会在 150ms
@@ -374,7 +374,7 @@ pub struct EngineState {
     /// 连续落盘失败次数(I4):`should_flush` 据此做指数退避,防写失败时
     /// 「dirty ≥ 阈值 → 每 150ms 全量遍历 + 写盘」紧循环。成功清零。
     flush_failures: AtomicU32,
-    /// 落盘串行锁:stop 落盘与消费线程退出落盘/节流落盘互斥(曾实测并发
+    /// 落盘串行锁:stop 落盘与消费线程退出落盘/闸门触发落盘互斥(曾实测并发
     /// write_atomic 交错损坏索引;tmp 名唯一化之外的语义级双保险)。
     flush_lock: Mutex<()>,
     dir_map: Mutex<DirIndexMap>,
@@ -1268,7 +1268,7 @@ fn build_meta_at(state: &EngineState, watermark: u64) -> IndexMeta {
 fn flush(state: &EngineState, paths: &DaemonPaths) {
     // 落盘串行域只覆盖写盘/换基;压力归还在锁释放后执行——8 轮
     // malloc_zone_pressure_relief 不需要与其它落盘路径互斥,持锁跑会无谓拉长
-    // flush 串行段(消费循环的落盘节流、stop 落盘都在等这把锁)。
+    // flush 串行段(消费循环的闸门触发落盘、stop 落盘都在等这把锁)。
     let relieve = {
         let _guard = state.flush_lock.lock_fail_fast("flush_lock");
         // 先按当前形态选路;形态只可能被并发 diff 从 Mutable/Shared 转成
@@ -1402,8 +1402,8 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
                     // P0 实测第 N 形态:腐化哨兵 25 连刷使 flush 永不成功、
                     // Overlay 无限增长(1.40M→2.38M 合成读数)。止损 = 置自愈
                     // 位,由消费循环触发降级全量重扫(全新 Base 一次清零账本与
-                    // 垃圾条目)。同时清 dirty + 推进节流起点:毒账本上重复全量
-                    // 遍历毫无收益(实测 5839 次连刷),等下个积累窗口再试。
+                    // 垃圾条目)。同时清 dirty + 推进退避锚点(`last_flush`):毒账本
+                    // 上重复全量遍历毫无收益(实测 5839 次连刷),等下个积累窗口再试。
                     state.heal_requested.store(true, Ordering::SeqCst);
                     log::error!("合并写遇账本腐化,已置降级重扫自愈位: {e}");
                     state.dirty.store(0, Ordering::Relaxed);
@@ -1411,7 +1411,7 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
                     *state.last_flush.lock_recover() = Instant::now();
                 } else {
                     log::error!("合并落盘失败: {e}");
-                    // I4:失败也推进节流起点并累计失败次数——否则 dirty 恒 ≥
+                    // I4:失败也推进退避锚点并累计失败次数——否则 dirty 恒 ≥
                     // 阈值时每个 150ms 轮次都会重新触发全量遍历 + 写盘。
                     state.flush_failures.fetch_add(1, Ordering::Relaxed);
                     *state.last_flush.lock_recover() = Instant::now();
@@ -1435,14 +1435,14 @@ fn flush_merged(state: &EngineState, paths: &DaemonPaths) -> bool {
                 log::info!("合并写期间有新增量(世代前移),本轮不替换,下轮重试");
                 defer_stale_merge(state);
             }
-            // 节流起点按「尝试过 flush」推进:失败重试不密集化
+            // 退避锚点按「尝试过 flush」推进:失败重试不密集化
             *state.last_flush.lock_recover() = Instant::now();
             // 合并写的条目流/缓冲产物已释放;堆压力归还在 flush_lock 释放后
             // 由 flush 统一执行(见 flush 的块作用域)。
         }
         Err(e) => {
             log::error!("合并产物重载失败(保留增量态,下轮重试): {e}");
-            // 节流起点照推进 + 失败退避(I4):dirty 已超批量阈值时,失败重试
+            // 退避锚点照推进 + 失败退避(I4):dirty 已超批量阈值时,失败重试
             // 不得退化为消费循环逐轮密集全量重写。
             state.flush_failures.fetch_add(1, Ordering::Relaxed);
             *state.last_flush.lock_recover() = Instant::now();
@@ -1509,9 +1509,9 @@ fn swap_base_if_fresh(
 }
 
 /// 陈旧快照(放弃替换)的收尾:盘面已含本批快照增量(写的就是含增量态),
-/// 计入 dirty 的变更视为已落盘——清零让下次落盘等新变更积累(30k/120s)。
-/// 否则 dirty 恒过阈值使全量合并写背靠背密集重试,而写期间的新 diff 又使
-/// 世代前移,自激成风暴(P0 实测 23 次背靠背全量写的放大器之一)。
+/// 计入 dirty 的变更视为已落盘——清零让下次落盘等新变更积累(30k 阈值或
+/// Overlay 规模闸)。否则 dirty 恒过阈值使全量合并写背靠背密集重试,而写期间
+/// 的新 diff 又使世代前移,自激成风暴(P0 实测 23 次背靠背全量写的放大器之一)。
 fn defer_stale_merge(state: &EngineState) {
     state.dirty.store(0, Ordering::Relaxed);
     state.flush_failures.store(0, Ordering::Relaxed);
@@ -1606,22 +1606,34 @@ fn flush_retry_backoff(failures: u32) -> Duration {
 }
 
 fn should_flush(state: &EngineState) -> bool {
-    let dirty = state.dirty.load(Ordering::Relaxed);
+    let since_last = state.last_flush.lock_recover().elapsed();
+    should_flush_with(
+        state.dirty.load(Ordering::Relaxed),
+        state.flush_failures.load(Ordering::Relaxed),
+        since_last,
+        overlay_over_limit(state),
+    )
+}
+
+/// 落盘判定(纯函数,便于钉优先级):dirty 0 短路 → 失败退避窗口 → 两道触发
+/// (累计变更达到阈值,或 Overlay 规模到上限)。失败退避优先于两道闸:写失败
+/// 不清 dirty,退避窗口内重试只会把消费循环钉在全量遍历上(I4)。
+fn should_flush_with(
+    dirty: u64,
+    failures: u32,
+    since_last_flush: Duration,
+    overlay_over: bool,
+) -> bool {
     if dirty == 0 {
         return false;
     }
-    let last = *state.last_flush.lock_recover();
-    // I4:落盘连续失败时,阈值(dirty ≥ 30k)与 Overlay 规模闸都必须让位于
-    // 退避窗口——否则写失败不清 dirty,消费循环每 150ms 重试一次全量遍历。
-    let failures = state.flush_failures.load(Ordering::Relaxed);
-    if failures > 0 && last.elapsed() < flush_retry_backoff(failures) {
+    if failures > 0 && since_last_flush < flush_retry_backoff(failures) {
         return false;
     }
-    // 规模闸:变更计数或 Overlay 规模任一到阈值即合并,防单次增量无界增长。
-    dirty >= FLUSH_DIRTY_LIMIT || overlay_over_limit(state)
+    dirty >= FLUSH_DIRTY_LIMIT || overlay_over
 }
 
-/// Overlay 是否已超过常驻规模上限(条目数或三段 arena 字节)。
+/// Overlay 是否已达到常驻规模上限(条目数或三段 arena 字节)。
 fn overlay_over_limit(state: &EngineState) -> bool {
     let h = state.holder.read_fail_fast("holder");
     match &*h {
@@ -1730,7 +1742,7 @@ fn maybe_compact(state: &EngineState) {
     engine::malloc_pressure::release_heap_pressure();
 }
 
-/// 事件消费循环(重放与增量共用):批量 diff + 落盘节流 + 降级判定。
+/// 事件消费循环(重放与增量共用):批量 diff + 落盘判定 + 降级判定。
 /// 水位语义:接收(`seen_event_id`)与已应用(`applied_event_id`)分离,
 /// 落盘只取已应用水位(见 EngineState 字段注释)。
 #[allow(clippy::too_many_arguments)]
@@ -4478,6 +4490,44 @@ mod tests {
         assert!(overlay_exceeds_limit(0, OVERLAY_FLUSH_BYTES));
     }
 
+    /// should_flush 的优先级:dirty 0 短路 → 失败退避窗口 → 两道触发。
+    /// 突变「去掉 overlay 闸」「退避让位于两道闸」「dirty 0 不再短路」→ 对应断言红。
+    #[test]
+    fn should_flush_priorities_cover_overlay_gate_and_backoff() {
+        let long_ago = Duration::from_secs(3600);
+        assert!(
+            !should_flush_with(0, 0, long_ago, true),
+            "dirty 0:Overlay 超限也不落盘"
+        );
+        assert!(
+            !should_flush_with(1, 0, long_ago, false),
+            "两道闸都未到:不落盘"
+        );
+        assert!(
+            should_flush_with(1, 0, long_ago, true),
+            "变更少但 Overlay 超限:落盘"
+        );
+        assert!(
+            should_flush_with(FLUSH_DIRTY_LIMIT, 0, long_ago, false),
+            "变更达到阈值:落盘"
+        );
+        assert!(
+            !should_flush_with(FLUSH_DIRTY_LIMIT, 1, Duration::from_secs(1), true),
+            "退避窗口内:两道闸都不得触发"
+        );
+    }
+
+    /// 退避封顶 120s:5s、10s、20s、40s、80s、120s、120s……
+    /// 突变「去掉 `.min(FLUSH_RETRY_BACKOFF_MAX)`」→ 末两条断言红。
+    #[test]
+    fn flush_retry_backoff_caps_at_backoff_max() {
+        assert_eq!(flush_retry_backoff(0), Duration::ZERO);
+        assert_eq!(flush_retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(flush_retry_backoff(5), Duration::from_secs(80));
+        assert_eq!(flush_retry_backoff(6), Duration::from_secs(120));
+        assert_eq!(flush_retry_backoff(7), Duration::from_secs(120));
+    }
+
     /// P0 替换段迁移钉(T4):重扫替换段必须「直写落盘 → remap mmap Base → 清
     /// Overlay」,完成后 holder 为 Shared(mmap 直挂),绝不回退堆 Mutable
     /// (否则重新引入百万级堆驻留)。突变「替换段回退 *holder = Mutable(idx)」
@@ -5591,7 +5641,7 @@ mod tests {
 
     // ---------- I4:落盘失败退避 ----------
 
-    /// I4:落盘失败必须推进节流并计入失败次数(指数退避);否则 dirty 恒 ≥ 阈值
+    /// I4:落盘失败必须推进退避锚点并计入失败次数(指数退避);否则 dirty 恒 ≥ 阈值
     /// 时消费循环每 150ms 重试全量遍历 + 写盘。
     /// 突变「失败分支不推进 last_flush / 不累计失败」→ 首轮失败后 should_flush
     /// 仍为 true,本测红。
