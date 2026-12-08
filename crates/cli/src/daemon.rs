@@ -2508,8 +2508,8 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         .unwrap_or(8);
 
     // (建流起点水位, 是否来自落盘索引的停机重放——首扫无需抽样对拍,
-    //  本次启动是否真的触发了后台全量重扫)
-    let (last_event_id, replayed_from_disk, startup_rescan) = match persist::load_mmap(
+    //  本次启动是否 spawn 了恢复重扫(启动重扫或判毒重扫))
+    let (last_event_id, replayed_from_disk, recovery_spawned) = match persist::load_mmap(
         &paths.index_file(),
     ) {
         Ok(view) => {
@@ -2526,12 +2526,17 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
             // 反复收编(实机 churn 十余分钟)。判毒即后台全量重扫(重扫期间旧
             // Base 仍可查,产物就位后原子换基)。
             let (missing, sampled) = index_path_missing_sample(view.as_ref());
+            // 本次启动是否 spawn 了恢复重扫(启动重扫或判毒重扫之一)。两者共用
+            // `recovery_pending` 的收敛判据:此处置位仅用于决定装载完成后是否
+            // 提前清零,真正的清零由 degrade_and_rescan 收尾做。
+            let mut rescan_spawned = false;
             if is_poison_sample(missing, sampled) {
                 log::warn!(
                     "索引健全性抽检: {missing}/{sampled} 条路径不存在,判索引中毒(历史版本产物),转全量重扫彻底重建"
                 );
                 state.set_state(state::DEGRADED);
                 spawn_rescan(&state, &paths);
+                rescan_spawned = true;
             }
             *state.holder.write_fail_fast("holder") = IndexHolder::Shared(view);
             state.set_state(state::RECONCILING);
@@ -2549,8 +2554,9 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
                 log::info!("启动转全量重扫(unclean={unclean} since={last_id})");
                 state.set_state(state::DEGRADED);
                 spawn_rescan(&state, &paths);
+                rescan_spawned = true;
             }
-            (last_id, true, trigger)
+            (last_id, true, rescan_spawned)
         }
         Err(e) => {
             log::info!("无可用落盘索引({e}),首扫建索引");
@@ -2628,9 +2634,10 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         }
     };
     let is_replay = last_event_id != fsevents::SINCE_NOW && last_event_id != 0;
-    // 启动重扫在途时保持 DEGRADED:状态由重扫线程收尾置 READY(设计 §3 进
-    // degraded、重扫完成 → 就绪);否则本次启动会以「补齐中」显示整个重扫过程。
-    if is_replay && !startup_rescan {
+    // 启动恢复重扫(启动重扫或判毒重扫)在途时保持 DEGRADED:状态由重扫线程
+    // 收尾置 READY(设计 §3 进 degraded、重扫完成 → 就绪);否则本次启动会以
+    // 「补齐中」显示整个重扫过程。
+    if is_replay && !recovery_spawned {
         state.set_state(state::RECONCILING);
     }
     let st = state.clone();
@@ -2654,10 +2661,10 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         let p = paths.clone();
         spawn_guarded("volume-monitor", move || volumes::monitor_loop(st, p));
     }
-    // 本次启动不需要重扫(干净收尾且水位非 0、或首扫刚完成):装载即完成,
-    // 盘面即真相,恢复结束。启动重扫在途时保持置位,由 degrade_and_rescan 的
-    // 收尾清零(建流失败的早退分支同样不清:它 spawn 的重扫尚未完成)。
-    if !startup_rescan {
+    // 本次启动未 spawn 任何恢复重扫(干净收尾且水位非 0、或首扫刚完成):装载
+    // 即完成,盘面即真相,恢复结束。有重扫在途时保持置位,由 degrade_and_rescan
+    // 的收尾清零(建流失败的早退分支同样不清:它 spawn 的重扫尚未完成)。
+    if !recovery_spawned {
         state.recovery_pending.store(false, Ordering::SeqCst);
     }
     Ok(())
