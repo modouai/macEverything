@@ -347,3 +347,31 @@ fn pending_change_does_not_flush_by_time() {
         "SIGTERM 后应以退出码 0 退出,实际 {status}"
     );
 }
+
+/// 干净停止后再启动、停机窗口只有「无名称变化」的事件:启动补放不需要整包
+/// 重写 index.bin(旧行为每次启动写一遍 ~300MB)。
+/// 突变「HistoryDone 无条件 flush」→ 启动时 mtime 变化,本测红。
+#[test]
+#[ignore]
+fn clean_start_without_content_changes_does_not_rewrite_index() {
+    let inst = Instance::new();
+    let mut child = inst.start();
+    inst.wait_ready(Duration::from_secs(30));
+    let status = stop_by_sigterm(&mut child);
+    assert!(status.success(), "首轮停止应以 0 退出,实际 {status}");
+    let persisted = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+
+    // 停机窗口内产生一个事件但不改名称(改 mtime/内容):重放会 diff,但索引
+    // 条目无变化。
+    let probe = inst.tree.path().join("docs").join("基础探针.md");
+    std::fs::write(&probe, b"y").unwrap();
+
+    let mut child = inst.start();
+    inst.wait_ready(Duration::from_secs(30));
+    // 留出任何晚于就绪的异步落盘时间。
+    std::thread::sleep(Duration::from_secs(2));
+    let after_start = std::fs::metadata(inst.index()).unwrap().modified().unwrap();
+    assert_eq!(persisted, after_start, "无内容变化的启动不应重写 index.bin");
+    let status = stop_by_sigterm(&mut child);
+    assert!(status.success(), "停止应以 0 退出,实际 {status}");
+}
