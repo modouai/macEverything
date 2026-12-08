@@ -189,7 +189,7 @@ fn stop_by_cli(inst: &Instance, child: &mut Child) -> std::process::ExitStatus {
 }
 
 /// 经 SIGTERM 停止,返回 daemon 的退出状态。
-fn stop_by_sigterm(_inst: &Instance, child: &mut Child) -> std::process::ExitStatus {
+fn stop_by_sigterm(child: &mut Child) -> std::process::ExitStatus {
     kill(child.id(), libc::SIGTERM);
     wait_exit(child, Duration::from_secs(5))
 }
@@ -290,7 +290,7 @@ fn sigterm_persists_then_clears_marker() {
     inst.wait_found("信号探针", Duration::from_secs(10));
     assert!(inst.marker().exists(), "运行期间会话标记应存在");
 
-    let status = stop_by_sigterm(&inst, &mut child);
+    let status = stop_by_sigterm(&mut child);
 
     assert!(
         status.success(),

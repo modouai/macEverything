@@ -371,6 +371,10 @@ pub struct EngineState {
     /// → 又触发重扫(实测 420 次重复重扫,日志刷屏且索引永在重扫)。
     rescan_floor: AtomicU64,
     stopping: AtomicBool,
+    /// 恢复未完成:盘面可能不可信——启动装载尚未完成,或启动触发的全量重扫
+    /// 尚未完成。置位期间收尾不得落盘/清标记(否则下次启动会跳过本该发生的
+    /// 重扫,留下静默缺口)。装载完成且无重扫、或任一全量重扫收尾后清零。
+    recovery_pending: AtomicBool,
     dirty: AtomicU64,
     last_flush: Mutex<Instant>,
     /// 连续落盘失败次数(I4):`should_flush` 据此做指数退避,防写失败时
@@ -679,6 +683,7 @@ impl EngineState {
             applied_event_id: AtomicU64::new(0),
             rescan_floor: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
+            recovery_pending: AtomicBool::new(false),
             dirty: AtomicU64::new(0),
             last_flush: Mutex::new(Instant::now()),
             flush_failures: AtomicU32::new(0),
@@ -2103,6 +2108,9 @@ fn degrade_and_rescan(state: &EngineState, paths: &DaemonPaths, wait_for_lock: b
     // (实测 254MB)在此一次性归还内核。
     engine::malloc_pressure::release_heap_pressure();
     state.set_state(state::READY);
+    // 全量重扫收尾:扫描产物已落盘,盘面即真相,恢复结束。(运行期重扫清一个
+    // 已是 false 的标志无副作用;此处覆盖启动重扫的置位。)
+    state.recovery_pending.store(false, Ordering::SeqCst);
     *state.last_rescan.lock_recover() = Some(Instant::now());
     log::info!(
         "重扫完成(条目数: {:?})",
@@ -2646,6 +2654,12 @@ fn cold_start(state: Arc<EngineState>, paths: DaemonPaths, unclean: bool) -> Res
         let p = paths.clone();
         spawn_guarded("volume-monitor", move || volumes::monitor_loop(st, p));
     }
+    // 本次启动不需要重扫(干净收尾且水位非 0、或首扫刚完成):装载即完成,
+    // 盘面即真相,恢复结束。启动重扫在途时保持置位,由 degrade_and_rescan 的
+    // 收尾清零(建流失败的早退分支同样不清:它 spawn 的重扫尚未完成)。
+    if !startup_rescan {
+        state.recovery_pending.store(false, Ordering::SeqCst);
+    }
     Ok(())
 }
 
@@ -3098,6 +3112,9 @@ pub fn serve(paths: DaemonPaths) -> Result<()> {
     }
     shutdown::install_terminate_handlers();
     let state = Arc::new(EngineState::new());
+    // 从装载到启动重扫完成,盘面都不可信:置恢复未完成,收尾在此窗口内不得
+    // 落盘/清标记(cold_start 确认无需重扫、或全量重扫收尾时清零)。
+    state.recovery_pending.store(true, Ordering::SeqCst);
     // 接受连接前完成配置读取/迁移：查询与偏好写都依赖 cfg，不能把 None/旧值
     // 暴露给冷启动窗口，也不能让 HiddenSet/reset 在迁移赋值前落地。
     *state.cfg.lock_recover() =
