@@ -1850,7 +1850,15 @@ fn consume_events(
                             continue; // 已转 degraded(后台重扫),完成后自行置 READY
                         }
                         state.set_state(state::READY);
-                        flush(&state, &paths);
+                        // 重放没有改动任何条目(dirty=0):盘上索引即当前状态,整包
+                        // 重写只是白写(旧行为每次启动写 ~300MB)。把空账本收敛回
+                        // Shared,后续真实变更再合并;水位不前进是安全的——内容
+                        // 未变,下次启动从旧水位重放幂等。
+                        if state.dirty.load(Ordering::Relaxed) != 0 {
+                            flush(&state, &paths);
+                        } else {
+                            collapse_empty_overlay(&state);
+                        }
                     }
                     continue;
                 }
