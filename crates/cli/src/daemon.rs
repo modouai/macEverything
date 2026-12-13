@@ -1121,6 +1121,7 @@ fn apply_and_track(
     map: &mut DirIndexMap,
     abs_dir: &Path,
     excludes: &[std::path::PathBuf],
+    new_dirs: &mut Vec<PathBuf>,
 ) -> u32 {
     let Some(target) = resolve_target(map, overlay, abs_dir) else {
         return 0;
@@ -1137,7 +1138,7 @@ fn apply_and_track(
     }
     // OverlayDir 目标的活性在 resolve_target 内已自愈(死键摘除返回 None)。
     let base_view = base.as_view();
-    match overlay.apply_diff(base_view, target, abs_dir, excludes) {
+    match overlay.apply_diff_collect(base_view, target, abs_dir, excludes, new_dirs) {
         Ok(stats) => {
             state
                 .dirty
@@ -1158,14 +1159,33 @@ fn apply_and_track(
         }
         Err(e) => {
             state.io_errors.fetch_add(1, Ordering::Relaxed);
-            handle_diff_error(state, base, overlay, map, abs_dir, excludes, &e);
+            handle_diff_error(state, base, overlay, map, abs_dir, excludes, &e, new_dirs);
             0
         }
     }
 }
 
-/// 对单个目录应用 diff(未索引时先补链);返回该目录的变更条数。
+/// 对单个目录应用 diff(未索引时先补链);返回该目录及其新增子目录的变更条数。
+///
+/// 新增目录下钻(rename-descend):目录级事件不报被 rename/move 进来的目录路径
+/// ——父目录 diff 只把它收成一个条目,内容没有任何事件可依。故本次 diff 产物里
+/// 的「新增目录」全部入队继续 diff,直到新增子树闭合。队列处理在锁外
+/// (`diff_one_apply` 内各自取放 holder/dir_map),同一入口内每目录至多一次。
+/// 常规 mkdir/解压这些目录本就有自身事件(同批 `DirBatcher` 去重),不增净工作。
 fn diff_one(state: &EngineState, abs_dir: &Path) -> u32 {
+    let mut pending: Vec<PathBuf> = Vec::new();
+    let mut total = diff_one_apply(state, abs_dir, &mut pending);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    while let Some(dir) = pending.pop() {
+        if seen.insert(dir.clone()) {
+            total += diff_one_apply(state, &dir, &mut pending);
+        }
+    }
+    total
+}
+
+/// 单目录 diff 本体(锁内):见 [`diff_one`] 的下降语义说明。
+fn diff_one_apply(state: &EngineState, abs_dir: &Path, new_dirs: &mut Vec<PathBuf>) -> u32 {
     // canonical 基址统一形态:map 键全 canonical;diff 的读取目录与子键拼接同基址。
     let base = abs_dir
         .canonicalize()
@@ -1229,7 +1249,15 @@ fn diff_one(state: &EngineState, abs_dir: &Path) -> u32 {
             if engine::scanner::is_excluded(next, &excludes) {
                 return changed; // 链上出现排除目录:不拉回索引
             }
-            changed += apply_and_track(state, holder_base, overlay, &mut map, &cur, &excludes);
+            changed += apply_and_track(
+                state,
+                holder_base,
+                overlay,
+                &mut map,
+                &cur,
+                &excludes,
+                new_dirs,
+            );
             if resolve_target(&map, overlay, next).is_none() {
                 return changed; // 祖先 diff 未纳入该级(根外/竞态删):放弃
             }
@@ -1238,7 +1266,16 @@ fn diff_one(state: &EngineState, abs_dir: &Path) -> u32 {
         // 走完 chain 后 cur == base(目标自身尚未 diff)
     }
 
-    changed + apply_and_track(state, holder_base, overlay, &mut map, &base, &excludes)
+    changed
+        + apply_and_track(
+            state,
+            holder_base,
+            overlay,
+            &mut map,
+            &base,
+            &excludes,
+            new_dirs,
+        )
 }
 
 fn build_meta(state: &EngineState) -> IndexMeta {
@@ -2369,6 +2406,7 @@ fn mask_deleted_via_parent(
     map: &mut DirIndexMap,
     abs_dir: &Path,
     excludes: &[std::path::PathBuf],
+    new_dirs: &mut Vec<PathBuf>,
 ) -> Option<u32> {
     let mut cur = abs_dir.to_path_buf();
     loop {
@@ -2391,7 +2429,7 @@ fn mask_deleted_via_parent(
                 continue;
             }
         }
-        match overlay.apply_diff(view, target, &cur, excludes) {
+        match overlay.apply_diff_collect(view, target, &cur, excludes, new_dirs) {
             Ok(stats) => {
                 let mut changed = stats.added + stats.removed;
                 // 与 apply_and_track 的寻址面维护同构:祖先 diff 后补登其 base
@@ -2422,6 +2460,10 @@ fn mask_deleted_via_parent(
 /// 陈旧子树误判为有效);EPERM/EACCES → 保留条目(与首扫「入索引 + 记 gaps +
 /// 空子树」语义一致,摘除会被父 diff 重插制造插-摘振荡,且不进 overlay)+ 负
 /// 缓存短路;其他 errno 连续 3 次按持久失败处理。
+///
+/// 8 参:与 diff 应用侧(holder/dir_map/excludes/新增目录清单)逐项对应,
+/// 打包成结构体只会在各调用点重造同一组字段。
+#[allow(clippy::too_many_arguments)]
 fn handle_diff_error(
     state: &EngineState,
     base: &mut BaseRef,
@@ -2430,6 +2472,7 @@ fn handle_diff_error(
     abs_dir: &Path,
     excludes: &[std::path::PathBuf],
     e: &std::io::Error,
+    new_dirs: &mut Vec<PathBuf>,
 ) {
     match e.kind() {
         // NotADirectory:事件意外指向文件(目录级事件下不应出现,防御旧行为/异常
@@ -2441,7 +2484,9 @@ fn handle_diff_error(
             // Base 子树屏蔽(anchors/overlaid 账本),查询与合并写自然不再收录。
             // 这避免了为一次删除把整份 Base 物化成堆索引(实机 145 万条目
             // ≈150MB 堆,flush 换基后整块变不可折叠死页)的旧路径。
-            if mask_deleted_via_parent(state, base, overlay, map, abs_dir, excludes).is_some() {
+            if mask_deleted_via_parent(state, base, overlay, map, abs_dir, excludes, new_dirs)
+                .is_some()
+            {
                 return; // 变更加入 dirty 已由 helper 记账
             }
             // 兜底:删除的是扫描根本身(无已索引祖先可借 listing 屏蔽)——此时
@@ -4421,6 +4466,77 @@ mod tests {
         assert!(!state.dir_map.lock_fail_fast("dir_map").contains_key(&gone));
     }
 
+    /// 合成视图里全部活条目的完整路径(diff 后「索引可见内容」的唯一口径)。
+    fn visible_paths(state: &Arc<EngineState>) -> std::collections::BTreeSet<String> {
+        let h = state.holder.read_fail_fast("holder");
+        let IndexHolder::Overlaid(st) = &*h else {
+            panic!("diff 后 holder 应为 Overlaid")
+        };
+        let view = st.overlay.composite_view(st.base.as_view());
+        view.entry_segments()
+            .iter()
+            .flat_map(|(start, seg)| {
+                (0..seg.len() as u32).map(move |j| (start + j, &seg[j as usize]))
+            })
+            .filter(|(i, e)| e.is_live() && view.entry_valid(*i))
+            .map(|(i, _)| view.full_path_composite(i))
+            .collect()
+    }
+
+    /// 目录 rename 后必须下钻:目录级事件只报父目录,新目录内容没有任何事件
+    /// (docs/specs/rename-descend/tech.md)。突变「diff_one 去掉工作队列」→ 内容
+    /// 断言红;「旧路径残留」断言钉删除方向。
+    #[test]
+    fn rename_same_parent_descends_into_moved_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("d1/sub")).unwrap();
+        std::fs::write(root.join("d1/sub/leaf.txt"), "").unwrap();
+        let state = seeded_state(&root, &["d1", "d1/sub"]);
+        std::fs::rename(root.join("d1"), root.join("d2")).unwrap();
+
+        assert!(diff_one(&state, &root) > 0, "改名应产生变更");
+        let paths = visible_paths(&state);
+        let leaf = root.join("d2/sub/leaf.txt");
+        assert!(
+            paths.contains(&leaf.to_string_lossy().into_owned()),
+            "改名后新路径下的内容必须收录: {paths:?}"
+        );
+        let old_prefix = format!("{}/d1", root.display());
+        assert!(
+            !paths.iter().any(|p| p.starts_with(&old_prefix)),
+            "旧路径不得残留: {paths:?}"
+        );
+    }
+
+    /// 移入既有目录(合并形态):目标父目录的 diff 把被移入目录当新子项收录,
+    /// 内容靠逐层下钻补上——子目录深度 ≥2,验证队列递归而非只下一层。
+    #[test]
+    fn move_into_existing_dir_descends_recursively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/sub")).unwrap();
+        std::fs::write(root.join("a/sub/x.txt"), "").unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        let state = seeded_state(&root, &["a", "a/sub", "b"]);
+        std::fs::rename(root.join("a"), root.join("b/a")).unwrap();
+
+        // 真实事件流:源父目录(root)与新父目录(b)各一条。
+        diff_one(&state, &root);
+        diff_one(&state, &root.join("b"));
+
+        let paths = visible_paths(&state);
+        let moved = root.join("b/a/sub/x.txt");
+        assert!(
+            paths.contains(&moved.to_string_lossy().into_owned()),
+            "移入既有目录后深层内容必须收录: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&root.join("a/sub/x.txt").to_string_lossy().into_owned()),
+            "旧位置不得残留: {paths:?}"
+        );
+    }
+
     /// 未知 errno 钉:连续 3 次失败才入负缓存(阈值防偶发错误被永久短路)。
     /// 突变阈值(3 → 1)→ 前两次断言红。
     #[test]
@@ -4438,13 +4554,40 @@ mod tests {
             };
             let OverlaidState { base, overlay } = st.as_mut();
             let mut map = state.dir_map.lock_fail_fast("dir_map");
-            handle_diff_error(&state, base, overlay, &mut map, &dir, &[], &e);
-            handle_diff_error(&state, base, overlay, &mut map, &dir, &[], &e);
+            handle_diff_error(
+                &state,
+                base,
+                overlay,
+                &mut map,
+                &dir,
+                &[],
+                &e,
+                &mut Vec::new(),
+            );
+            handle_diff_error(
+                &state,
+                base,
+                overlay,
+                &mut map,
+                &dir,
+                &[],
+                &e,
+                &mut Vec::new(),
+            );
             assert!(
                 !state.perm_denied.lock_recover().contains(&dir),
                 "前两次不入负缓存"
             );
-            handle_diff_error(&state, base, overlay, &mut map, &dir, &[], &e);
+            handle_diff_error(
+                &state,
+                base,
+                overlay,
+                &mut map,
+                &dir,
+                &[],
+                &e,
+                &mut Vec::new(),
+            );
         }
         assert!(
             state.perm_denied.lock_recover().contains(&dir),
@@ -5590,7 +5733,15 @@ mod tests {
         let mut overlay = engine::overlay::Overlay::new();
 
         let gone = d_key.join("deleted.txt");
-        let out = mask_deleted_via_parent(&state, &base, &mut overlay, &mut map, &gone, &[]);
+        let out = mask_deleted_via_parent(
+            &state,
+            &base,
+            &mut overlay,
+            &mut map,
+            &gone,
+            &[],
+            &mut Vec::new(),
+        );
         assert!(out.is_some(), "应上溯到有效祖先完成屏蔽,而不是 panic");
         assert_ne!(map.get(&d_key), Some(999), "陈旧越界键不得保留");
     }

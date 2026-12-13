@@ -183,6 +183,21 @@ impl Overlay {
         abs_dir: &Path,
         excludes: &[PathBuf],
     ) -> std::io::Result<DiffStats> {
+        self.apply_diff_collect(base, target, abs_dir, excludes, &mut Vec::new())
+    }
+
+    /// 同 [`apply_diff`](Self::apply_diff),额外收集本次 diff **新增的目录子项**
+    /// 完整路径(磁盘 display 形态)。目录级事件不报被 rename 进来的目录路径,
+    /// 它的内容只能由调用方据此下钻 diff(docs/specs/rename-descend/tech.md)。
+    pub fn apply_diff_collect(
+        &mut self,
+        base: &dyn IndexView,
+        target: DiffTarget,
+        abs_dir: &Path,
+        excludes: &[PathBuf],
+        new_dirs: &mut Vec<PathBuf>,
+    ) -> std::io::Result<DiffStats> {
+        let _ = &new_dirs;
         let listing = crate::watcher::read_dir_listing(abs_dir, excludes)?;
         // Base 直接子项名 → 条目号(仅为目录子项建 anchors 桥;O(n) 全表扫与既有
         // diff_dir 的 children_of 同代价,预算内)。Overlay 目标无 Base 子项可桥。
@@ -285,6 +300,13 @@ impl Overlay {
                 .collect()
         };
         for (name, is_dir) in &listing {
+            // 新增目录入清单(daemon 据此逐层下钻):判定基准是**本次 diff 前的
+            // 子项集**(prior),不是 overlay 现有子项(old)——首 diff 时 old 为空,
+            // 拿它判定会把整层既有目录误报成新增,大目录首次 diff 全量下钻。
+            // 类型翻转(文件 → 目录)也入清单:此前没有子树内容可读。
+            if *is_dir && prior.get(name) != Some(&true) {
+                new_dirs.push(abs_dir.join(name));
+            }
             match prior.get(name) {
                 Some(d) if *d == *is_dir => {}
                 Some(_) => added += 1, // 类型翻转 = 删 + 增
@@ -2158,6 +2180,80 @@ mod tests {
             .unwrap();
         assert_eq!((stats.added, stats.removed), (1, 0));
         assert!(!ov.is_empty(), "有漂移必须建立 Overlay 账本");
+    }
+
+    /// 新增目录清单钉:只有「本次 diff 前不存在的目录」才入清单。
+    /// 既有目录不得误报——首 diff 时 overlay anchor 尚无子项,若以「overlay 里
+    /// 没有」判定新增,整层既有目录都会被当成新增(千万级目录树首次 diff 全量
+    /// 下钻)。突变「判定改回 existing.is_none()」→ 本测第二条断言红。
+    #[test]
+    fn collect_new_dirs_reports_only_added_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("keep/sub")).unwrap();
+        std::fs::write(root.join("keep/sub/x.txt"), "").unwrap();
+        let base = scan(&root);
+        let root_id = id_of(&base, &root);
+        let mut ov = Overlay::new();
+
+        let mut new_dirs = Vec::new();
+        ov.apply_diff_collect(&base, DiffTarget::Base(root_id), &root, &[], &mut new_dirs)
+            .unwrap();
+        assert!(new_dirs.is_empty(), "零漂移不得报新增目录: {new_dirs:?}");
+
+        // 真实漂移但无新增目录:新文件 + 既有目录(keep 及其子树)都不得入清单。
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        new_dirs.clear();
+        ov.apply_diff_collect(&base, DiffTarget::Base(root_id), &root, &[], &mut new_dirs)
+            .unwrap();
+        assert!(
+            new_dirs.is_empty(),
+            "既有目录与文件不得报为新增目录: {new_dirs:?}"
+        );
+    }
+
+    /// rename 进来的目录整棵子树没有任何事件指向它(目录级事件只报父目录),
+    /// 内容收录全靠这份清单触发下钻。突变「去掉 push」→ 本测红。
+    #[test]
+    fn collect_new_dirs_reports_renamed_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("d1/sub")).unwrap();
+        std::fs::write(root.join("d1/sub/leaf.txt"), "").unwrap();
+        let base = scan(&root);
+        let root_id = id_of(&base, &root);
+        let mut ov = Overlay::new();
+
+        let mut new_dirs = Vec::new();
+        ov.apply_diff_collect(&base, DiffTarget::Base(root_id), &root, &[], &mut new_dirs)
+            .unwrap();
+        assert!(new_dirs.is_empty(), "首次 diff 无漂移: {new_dirs:?}");
+
+        std::fs::rename(root.join("d1"), root.join("d2")).unwrap();
+        new_dirs.clear();
+        ov.apply_diff_collect(&base, DiffTarget::Base(root_id), &root, &[], &mut new_dirs)
+            .unwrap();
+        assert_eq!(new_dirs, vec![root.join("d2")], "改名目录必须入新增清单");
+    }
+
+    /// 类型翻转(文件 → 目录)后的新目录同样要下钻:此前是文件没有子树,
+    /// 现在的内容不会被任何事件覆盖。突变「判定只认 prior 缺席、不认类型不符」→ 红。
+    #[test]
+    fn collect_new_dirs_reports_type_flipped_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::write(root.join("node"), "").unwrap();
+        let base = scan(&root);
+        let root_id = id_of(&base, &root);
+        let mut ov = Overlay::new();
+
+        std::fs::remove_file(root.join("node")).unwrap();
+        std::fs::create_dir(root.join("node")).unwrap();
+        std::fs::write(root.join("node/leaf.txt"), "").unwrap();
+        let mut new_dirs = Vec::new();
+        ov.apply_diff_collect(&base, DiffTarget::Base(root_id), &root, &[], &mut new_dirs)
+            .unwrap();
+        assert_eq!(new_dirs, vec![root.join("node")], "文件翻目录必须下钻");
     }
 
     /// 合并收集版给 daemon 的 `new_dirs` 路径必须是**磁盘 display 形态**:
