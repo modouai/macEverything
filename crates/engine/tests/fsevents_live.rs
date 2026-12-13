@@ -97,6 +97,56 @@ fn live_dir_events_report_directories() {
     assert!(!saw_file, "未设 FileEvents 时不应上报文件路径");
 }
 
+/// 目录 rename 语义钉(生产建流参数):rename 只上报**父目录**,不报改名后的
+/// 目录路径。daemon 的「新增目录下钻」正是为这条语义兜底
+/// (`docs/specs/rename-descend/tech.md`);若系统改为上报新目录路径,下钻只是
+/// 幂等冗余,本测先红提示复核而不是静默改变增量工作量。
+#[test]
+#[ignore = "需真实 FS 事件与 runloop,实机验证"]
+fn live_dir_events_rename_reports_parent_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let canon = dir.path().canonicalize().unwrap();
+    let sub = canon.join("sub");
+    std::fs::create_dir_all(sub.join("deep")).unwrap();
+    std::fs::write(sub.join("deep/leaf.txt"), b"x").unwrap();
+    let paths = [canon.to_string_lossy().into_owned()];
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let (mut stream, rx) =
+        fsevents::start_stream(&refs, fsevents::SINCE_NOW, 0.05, fsevents::DIR_EVENTS)
+            .expect("建流失败");
+    std::thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {} // 丢弃建树阶段的事件
+
+    let renamed = canon.join("sub2");
+    std::fs::rename(&sub, &renamed).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_parent = false;
+    let mut saw_new_path = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(ev) => {
+                let p = std::path::PathBuf::from(&ev.path);
+                let p = p.canonicalize().unwrap_or(p);
+                if p == canon {
+                    saw_parent = true;
+                    break;
+                }
+                if p == renamed {
+                    saw_new_path = true;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stream.stop();
+    assert!(saw_parent, "rename 应上报父目录:{}", canon.display());
+    assert!(
+        !saw_new_path,
+        "rename 不应上报改名后的目录路径(上报则文档化下钻依据需复核)"
+    );
+}
+
 /// 压力观测:单目录 20k 次建/删,统计收到的事件数与丢弃标记。
 /// 用途:区分「事件量本身大」与「回调消费不过来」——若同目录风暴仍逐事件上报,
 /// 目录级 flag 并不能降低事件量,瓶颈在消费侧。
