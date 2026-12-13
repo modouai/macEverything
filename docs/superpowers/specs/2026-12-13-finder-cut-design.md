@@ -125,7 +125,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 - 生效条件 = 开关开启 ∧ 辅助功能已授权。
 - 首次成立：解析前台 Finder → 创建会话级 tap（启用位按当前前台决定）→ 注册前台切换观察者 → 持有一个 `userInitiatedAllowingIdleSystemSleep` 的 process activity（cmdX 实测：无界面时 App Nap 会让 tap 回调超时、系统随后禁用 tap）。
 - 前台切换：观察者只改 tap 启用位，不重建 tap。
-- 关闭开关：禁用并销毁 tap、清剪切态、结束 process activity、HUD 立即隐藏。
+- 关闭开关：禁用 tap（tap 与线程常驻不销毁，同 panel detector 先例——禁用期间系统不投递事件）、清剪切态、结束 process activity、HUD 立即隐藏。
 - tap 被系统禁用（回调超时、权限变动）：收到 `tapDisabledBy*` 后立即 `CGEventTapEnable` 重开；失败留痕，功能静默失效，不改设置。
 - 授权生效：用户刚在系统设置授权时，运行中的进程能否立即创建 tap 列 M0；不能则 1 秒一次重试（至多 30 秒），仍失败按「重启 App 生效」提示（ahmadawais/cut 的做法是授权后自动重启进程）。
 - 授权跃迁监听：除既有 500ms 等待器外，可加 `com.apple.accessibility.api` 分布式通知加速（FinderClip、ahmadawais/cut 均用）。
@@ -195,7 +195,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 | 剪贴板被别的复制改动 | ⌘V / Esc 时代数不符 → 退化为普通粘贴 / 不清剪贴板 |
 | Finder 重启 | 无需处理：会话级 tap 不受影响，前台 pid 每次现取 |
 | 目录助手跳转借用剪贴板 | 代数变化 → 剪切态作废（安全方向） |
-| 用户关闭开关 | 销毁 tap、清剪切态、结束 activity；HUD 立即隐藏 |
+| 用户关闭开关 | 禁用 tap（常驻不销毁）、清剪切态、结束 activity；HUD 立即隐藏 |
 
 ## 7. 里程碑
 
