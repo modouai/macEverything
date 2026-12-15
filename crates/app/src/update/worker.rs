@@ -113,7 +113,9 @@ pub fn run(job: InstallJob, id: u64, tx: Sender<UpdateEvent>, cancel: Arc<Atomic
     }
     // 3) 解包并要求顶层恰好是 macEverything.app
     // 信任模型：归档已通过大小 + SHA-256 校验，内容视为可信；签名校验是纵深防御。
-    let extract_dir = staging_dir.join("extract");
+    // 解包目录按 job id 唯一命名：NSBundle 按路径缓存 bundle 信息，重试复用同一
+    // 路径会读到旧的 Info.plist。
+    let extract_dir = staging_dir.join(format!("extract-{id}"));
     let _ = std::fs::remove_dir_all(&extract_dir);
     if let Err(err) = std::fs::create_dir_all(&extract_dir) {
         log::warn!("更新:创建解包目录失败: {err}");
@@ -184,6 +186,8 @@ pub fn run(job: InstallJob, id: u64, tx: Sender<UpdateEvent>, cancel: Arc<Atomic
         crate::engine_launcher::set_expected_running(was_expected);
         return fail(ApplyError::Cancelled);
     }
+    // 校验通过后、破坏性步骤（重命名/停 daemon/交换）前即进入 Installing（设计 §7）。
+    send(UpdateEventKind::Installing);
     // 5) 暂存到安装目录（同卷 rename，原子）
     let _ = remove_dir_all_if_exists(&job.incoming);
     if let Err(err) = std::fs::rename(&new_app, &job.incoming) {
@@ -263,7 +267,6 @@ pub fn run(job: InstallJob, id: u64, tx: Sender<UpdateEvent>, cancel: Arc<Atomic
     }
     cleanup_staging(&staging_dir);
     log::info!("更新:原子交换完成,请求退出以完成安装");
-    send(UpdateEventKind::Installing);
     send(UpdateEventKind::ExitRequested);
 }
 

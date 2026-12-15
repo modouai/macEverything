@@ -574,6 +574,7 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
     let ctx = ctx.clone();
     // 立即叫一帧：根帧 tick 后把托盘/设置切到「检查中…」，不必等网络结果。
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(update_window::viewport_id());
     let failure_ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("update-check".to_owned())
@@ -583,6 +584,7 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
             let outcome = update::fetch_and_evaluate();
             if tx.send(outcome).is_ok() {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(update_window::viewport_id());
             }
         });
     if let Err(err) = spawned {
@@ -591,6 +593,7 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
         guard.update.spawn_failed(err.to_string());
         drop(guard);
         failure_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        failure_ctx.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -667,18 +670,39 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
         .spawn(move || {
             let _running = EligibilityRunningGuard;
             let _repaint = RepaintOnDrop(ctx_worker.clone());
-            let result = match platform::current_bundle_path() {
-                None => Err(update::install::InstallBlock::NoBundle),
-                Some(bundle) => {
-                    let signed = platform::is_developer_id_signed_self();
-                    update::install::evaluate(&update::install::SystemFs, &bundle, signed, size)
-                }
-            };
-            {
-                let mut s = lock_shared(&shared_worker);
-                // 丢弃针对旧版本的迟到结果（检查可能已切换到更新的版本）。
-                if s.update.release().map(|r| r.target.version.as_str()) == Some(version.as_str()) {
-                    s.update.set_eligibility(result);
+            let mut size = size;
+            let mut version = version;
+            loop {
+                let result = match platform::current_bundle_path() {
+                    None => Err(update::install::InstallBlock::NoBundle),
+                    Some(bundle) => {
+                        let signed = platform::is_developer_id_signed_self();
+                        update::install::evaluate(&update::install::SystemFs, &bundle, signed, size)
+                    }
+                };
+                let next = {
+                    let mut s = lock_shared(&shared_worker);
+                    // 丢弃针对旧版本的迟到结果（检查可能已切换到更新的版本）。
+                    if s.update.release().map(|r| r.target.version.as_str())
+                        == Some(version.as_str())
+                    {
+                        s.update.set_eligibility(result);
+                    }
+                    // 结果写入/丢弃后重新核对：若期间发现了新版本，补算新版本资格。
+                    if s.update.needs_eligibility() {
+                        s.update
+                            .release()
+                            .map(|r| (r.target.size, r.target.version.clone()))
+                    } else {
+                        None
+                    }
+                };
+                match next {
+                    Some((next_size, next_version)) => {
+                        size = next_size;
+                        version = next_version;
+                    }
+                    None => break,
                 }
             }
             ctx_worker.request_repaint_of(egui::ViewportId::ROOT);

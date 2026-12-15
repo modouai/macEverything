@@ -125,7 +125,7 @@ impl UpdateState {
         self.window_open
     }
 
-    #[allow(dead_code)] // 供跳过版本查询（当前由 apply_skip_version 内部状态直接消费）
+    #[allow(dead_code)] // 仅单测断言用（生产路径直接读写字段）
     pub fn skipped_version(&self) -> Option<&str> {
         self.skipped_version.as_deref()
     }
@@ -194,6 +194,8 @@ impl UpdateState {
             {
                 self.rx = None;
                 self.started_at = None;
+                self.release = None;
+                self.eligibility = None;
                 self.phase = UpdatePhase::Failed;
                 log::warn!("检查更新超时({} 秒无结果)", WATCHDOG.as_secs());
                 changed = true;
@@ -218,6 +220,8 @@ impl UpdateState {
                             }
                             CheckOutcome::Failed(detail) => {
                                 log::warn!("检查更新失败: {detail}");
+                                self.release = None;
+                                self.eligibility = None;
                                 self.phase = UpdatePhase::Failed;
                             }
                         }
@@ -228,6 +232,8 @@ impl UpdateState {
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.started_at = None;
+                        self.release = None;
+                        self.eligibility = None;
                         self.phase = UpdatePhase::Failed;
                         log::warn!("检查更新工作线程异常退出(无结果)");
                         changed = true;
@@ -362,6 +368,8 @@ impl UpdateState {
     pub fn spawn_failed(&mut self, detail: String) {
         self.rx = None;
         self.started_at = None;
+        self.release = None;
+        self.eligibility = None;
         self.phase = UpdatePhase::Failed;
         log::warn!("检查更新工作线程启动失败: {detail}");
     }
@@ -889,6 +897,27 @@ mod tests {
         tx.send(CheckOutcome::UpToDate).unwrap();
         assert!(state.tick());
         assert!(state.eligibility().is_none());
+    }
+
+    #[test]
+    fn failed_check_clears_release_and_eligibility() {
+        let t0 = Instant::now();
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        state.set_eligibility(Ok(()));
+        assert!(!state.needs_eligibility());
+
+        let tx = state.begin_at(t0).unwrap();
+        tx.send(CheckOutcome::Failed("network down".into()))
+            .unwrap();
+        assert!(state.tick_at(t0 + Duration::from_millis(1)));
+        assert_eq!(state.phase(), &UpdatePhase::Failed);
+        assert!(state.release().is_none(), "失败后不得残留旧 release");
+        assert!(state.eligibility().is_none(), "失败后不得残留旧资格");
+        assert!(!state.needs_eligibility());
     }
 
     #[test]
