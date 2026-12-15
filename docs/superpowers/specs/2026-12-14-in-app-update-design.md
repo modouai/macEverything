@@ -324,9 +324,12 @@ rm -rf "$2" >>"$log" 2>&1
 
 1. 换包重启：两版 Developer ID 签名包，完整走一遍；验证新版本运行、登录项保留、辅助功能授权保留、daemon 换新版、索引直接加载。
 2. 公证 ZIP 经 `ditto` 解包后 `codesign --verify --strict` 与 `stapler validate` 通过；确认签名校验 API（或 `codesign` 回退路径）可用。
+   - 结论（2026-12-15）：2.8.3 正式 ZIP 经 `ditto -x -k` 解包后顶层仅 `macEverything.app`；`codesign --verify --strict` 通过（`com.gwork.maceverything`，Team `T6DVWYR4MC`）；旧包 `stapler validate` 报「does not have a ticket stapled to it」——旧 `release.sh` 在 staple 之前打 ZIP，新流程已改为 staple 后重打 ZIP。解包无 quarantine，不影响运行。Security framework 严格校验与篡改检测见 `platform::mac_update::verify_tests`（含忽略测试）。
 3. 下载任务进度与取消，含断网与慢网。
 4. 回退场景：非管理员账户、从 DMG 运行、ad-hoc 构建。
 5. 中断恢复：交换后强杀 helper、退出前强杀 App，确认旧版本可用、下次启动自愈。
+
+> 1、3、4、5 与 §13.3 的实机冒烟需在装好的 Developer ID 签名包与 `/Applications` 上执行，尚未实机跑完。
 
 ### 13.3 验收标准
 
