@@ -2393,8 +2393,14 @@ impl eframe::App for App {
         if platform::root_visible() != Some(false) {
             let mut s = self.shared();
             let Shared {
-                palette, results, ..
+                palette,
+                results,
+                update,
+                ..
             } = &mut *s;
+            let banner = update.hint_version().map(str::to_owned);
+            palette.update_banner = banner.clone();
+            results.update_banner = banner;
             results.draw(ui, frame, palette.icons_mut());
         }
 
@@ -2403,6 +2409,14 @@ impl eframe::App for App {
         if settings_requested {
             log::info!("齿轮:打开设置窗口");
             open_settings(&self.shared, &ctx);
+        }
+        let update_requested = self.shared().results.take_update_request();
+        if update_requested {
+            log::info!("标题栏更新胶囊:打开更新窗口");
+            open_update_window(&self.shared, &ctx);
+        }
+        if let Some(version) = self.shared().results.take_update_skip_request() {
+            apply_skip_version(&self.shared, &ctx, &version);
         }
 
         // 悬浮条第二视口:常驻注册(deferred;隐藏不销毁,L1/L2 选路 A)。

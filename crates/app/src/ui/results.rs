@@ -133,6 +133,12 @@ pub struct ResultsState {
     pub status_note_is_error: bool,
     /// 齿轮点击的「打开设置」请求(绘制内只置位;共享锁释放后由 App::ui 消费)。
     pub settings_requested: bool,
+    /// 标题栏更新胶囊点击：请求打开更新窗口（由 App::ui 统一消费）。
+    pub update_requested: bool,
+    /// 标题栏更新胶囊 ×：请求跳过该版本。
+    pub update_skip_requested: Option<String>,
+    /// 本帧标题栏胶囊显示的版本号（`None` = 不显示；App::ui 每帧写入）。
+    pub update_banner: Option<String>,
     /// 引擎状态快照(status 面;状态栏「索引状态」段)。
     engine: Option<EngineStatus>,
     /// 是否已取过一次引擎状态(区分「未检查」与「引擎未运行」)。
@@ -215,6 +221,9 @@ impl ResultsState {
             status_note: None,
             status_note_is_error: false,
             settings_requested: false,
+            update_requested: false,
+            update_skip_requested: None,
+            update_banner: None,
             engine: None,
             engine_known: false,
             // 启动即显示窗口(dev 形态):首帧补查状态 + 聚焦搜索框。
@@ -268,6 +277,14 @@ impl ResultsState {
     /// 消费齿轮的「打开设置」请求(置位发生在结果绘制内,开窗放在共享锁释放后)。
     pub fn take_settings_request(&mut self) -> bool {
         std::mem::take(&mut self.settings_requested)
+    }
+
+    pub fn take_update_request(&mut self) -> bool {
+        std::mem::take(&mut self.update_requested)
+    }
+
+    pub fn take_update_skip_request(&mut self) -> Option<String> {
+        self.update_skip_requested.take()
     }
 
     /// 托盘缺口项(product §3):唤起完整窗口并展开缺口面板。
@@ -620,16 +637,27 @@ impl ResultsState {
             .rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, palette.window_fill);
 
         // —— 标题栏(32):左侧留原生交通灯,右侧齿轮;中间为拖拽区 ——
+        let update_banner = self.update_banner.clone();
         let titlebar = egui::Panel::top("results-titlebar")
             .exact_size(window_tokens::TITLEBAR_H)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(palette.window_fill))
-            .show(ui, |ui| draw_titlebar(ui, &palette));
-        if titlebar.inner {
+            .show(ui, |ui| {
+                draw_titlebar(ui, &palette, update_banner.as_deref())
+            });
+        if titlebar.inner.settings {
             // 只置请求位:本帧仍持共享锁(results.draw 调用方),开窗命令与状态写入
             // 由 App::ui 在锁释放后经 `take_settings_request` 统一执行。
             self.settings_requested = true;
             log::info!("标题栏齿轮点击:请求打开设置窗口");
+        }
+        if titlebar.inner.update_open {
+            self.update_requested = true;
+            log::info!("标题栏更新胶囊点击:请求打开更新窗口");
+        }
+        if let Some(version) = titlebar.inner.update_skip {
+            log::info!("标题栏更新胶囊 ×:请求跳过 v{version}");
+            self.update_skip_requested = Some(version);
         }
 
         // —— 顶部:搜索行(52 + 1 分隔线,§3.1/§3.3) ——
@@ -1723,11 +1751,23 @@ fn draw_search_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
     );
 }
 
+/// 标题栏动作。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TitlebarAction {
+    settings: bool,
+    update_open: bool,
+    update_skip: Option<String>,
+}
+
 /// 标题栏(§3.1/§3.3):左侧 80px 留给原生交通灯(不绘制内容),右端齿轮按钮,
-/// 其余区域为窗口拖拽区。返回齿轮是否被点击(调用方置「打开设置」请求)。
+/// 齿轮左侧为更新提示胶囊(有新版时);其余区域为窗口拖拽区。
 ///
 /// 交通灯是原生 NSWindow 按钮,浮在内容之上;此处只负责不遮挡它们的视觉。
-fn draw_titlebar(ui: &mut egui::Ui, palette: &FullWindowPalette) -> bool {
+fn draw_titlebar(
+    ui: &mut egui::Ui,
+    palette: &FullWindowPalette,
+    update_version: Option<&str>,
+) -> TitlebarAction {
     let bar = ui.max_rect();
     let gear = egui::Rect::from_min_size(
         egui::pos2(
@@ -1737,14 +1777,103 @@ fn draw_titlebar(ui: &mut egui::Ui, palette: &FullWindowPalette) -> bool {
         egui::Vec2::splat(window_tokens::GEAR_SIZE),
     );
 
-    // 拖拽区 = 交通灯预留区之后到齿轮左缘。左侧 80px 不接管:原生交通灯自带
+    let mut action = TitlebarAction::default();
+
+    // 更新提示胶囊（标题栏右侧、齿轮左侧）
+    let mut drag_right = gear.left();
+    if let Some(version) = update_version {
+        let dark = ui.visuals().dark_mode;
+        let up = crate::ui::update_tokens::palette(dark);
+        let label = i18n::s().update_action_update_now;
+        let text = i18n::format::update_available(version);
+        let text_w = crate::ui::update_bar::text_width_at(ui, &text, 12.0);
+        let action_w = crate::ui::update_bar::text_width_at(ui, label, 11.5);
+        let l = crate::ui::update_bar::title_chip_layout(bar, gear.left(), text_w, action_w);
+        drag_right = l.chip.left();
+        ui.painter()
+            .rect_filled(l.chip, egui::CornerRadius::same(6), up.banner_fill);
+        crate::ui::update_bar::draw_update_icon(ui.painter(), l.icon, up.banner_icon);
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(l.text_left, l.chip.top()),
+            egui::pos2(l.action.left() - 6.0, l.chip.bottom()),
+        );
+        ui.painter().with_clip_rect(text_rect).text(
+            egui::pos2(l.text_left, l.chip.center().y),
+            egui::Align2::LEFT_CENTER,
+            &text,
+            crate::ui::font::id(12.0),
+            palette.file_name,
+        );
+        // 命中注册顺序（egui 0.37 后注册者在上层胜出）：先注册「打开」整块
+        // （除 × 外），再注册动作按钮，最后注册 × 使其在边界处胜出。
+        let open_rect =
+            egui::Rect::from_min_max(l.chip.min, egui::pos2(l.dismiss.left(), l.chip.bottom()));
+        let open = ui.interact(
+            open_rect,
+            ui.scope_id().with("results-update-open"),
+            egui::Sense::click(),
+        );
+        let open_clicked = open.clicked();
+        let _ = open.on_hover_cursor(egui::CursorIcon::PointingHand);
+        // 动作按钮（20 高）
+        let btn = ui.interact(
+            l.action,
+            ui.scope_id().with("results-update-action"),
+            egui::Sense::click(),
+        );
+        let btn_clicked = btn.clicked();
+        let btn_fill = if btn.is_pointer_button_down_on() || btn.hovered() {
+            up.accent_hover
+        } else {
+            up.accent
+        };
+        ui.painter()
+            .rect_filled(l.action, egui::CornerRadius::same(5), btn_fill);
+        ui.painter().text(
+            l.action.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            crate::ui::font::id(11.5),
+            up.on_accent,
+        );
+        let _ = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
+        // ×
+        let dismiss = ui.interact(
+            l.dismiss,
+            ui.scope_id().with("results-update-dismiss"),
+            egui::Sense::click(),
+        );
+        let dismiss_hovered = dismiss.hovered();
+        let dismiss_clicked = dismiss.clicked();
+        if dismiss_hovered {
+            ui.painter().rect_filled(
+                l.dismiss,
+                egui::CornerRadius::same(4),
+                palette.title_hover_fill,
+            );
+        }
+        crate::ui::update_bar::draw_close_icon(
+            ui.painter(),
+            l.dismiss.shrink(3.0),
+            crate::ui::settings_tokens::palette(dark).text_secondary,
+        );
+        let _ = dismiss.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if dismiss_clicked {
+            action.update_skip = Some(version.to_owned());
+        }
+        if btn_clicked || open_clicked {
+            action.update_open = true;
+        }
+    }
+
+    // 拖拽区 = 交通灯预留区之后到（胶囊或齿轮）左缘。左侧 80px 不接管:原生交通灯自带
     // 命中,自定义交互不覆盖其附近;双击与绿灯缩放走系统原生 zoom(见下)。
     let drag_rect = egui::Rect::from_min_max(
         egui::pos2(
             bar.left() + window_tokens::TRAFFIC_LIGHTS_RESERVE,
             bar.top(),
         ),
-        egui::pos2(gear.left(), bar.bottom()),
+        egui::pos2(drag_right, bar.bottom()),
     );
     let drag = ui.interact(
         drag_rect,
@@ -1773,7 +1902,8 @@ fn draw_titlebar(ui: &mut egui::Ui, palette: &FullWindowPalette) -> bool {
     }
     let inset = (window_tokens::GEAR_SIZE - window_tokens::GEAR_ICON) / 2.0;
     draw_settings_icon(ui.painter(), gear.rect.shrink(inset), palette.title_icon);
-    gear.on_hover_text(i18n::s().settings_tooltip).clicked()
+    action.settings = gear.on_hover_text(i18n::s().settings_tooltip).clicked();
+    action
 }
 
 /// Lucide `settings` 近似(16×16):外圈 + 内圈 + 8 个齿(visual.md §5.2 图标族)。

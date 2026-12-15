@@ -10,15 +10,12 @@ use crate::ui::tokens as tk;
 use crate::ui::update_tokens::UpdatePalette;
 
 /// 悬浮条下沿提示条高度。
-#[allow(dead_code)]
 pub const BAR_H: f32 = 36.0;
 /// 标题栏胶囊高度。
-#[allow(dead_code)]
 pub const CHIP_H: f32 = 24.0;
 
 /// 提示条命中动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum BannerAction {
     Open,
     Skip(String),
@@ -26,7 +23,6 @@ pub enum BannerAction {
 
 /// 悬浮条提示条内部矩形（纯计算，单测钉住）。
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub struct BannerLayout {
     pub icon: egui::Rect,
     pub text_left: f32,
@@ -37,7 +33,6 @@ pub struct BannerLayout {
     pub open: egui::Rect,
 }
 
-#[allow(dead_code)]
 pub fn palette_banner_layout(rect: egui::Rect, action_w: f32, pad_x: f32) -> BannerLayout {
     let cy = rect.center().y;
     let dismiss = egui::Rect::from_center_size(
@@ -64,7 +59,6 @@ pub fn palette_banner_layout(rect: egui::Rect, action_w: f32, pad_x: f32) -> Ban
 
 /// 标题栏胶囊内部矩形（纯计算，单测钉住）。
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub struct ChipLayout {
     pub chip: egui::Rect,
     pub icon: egui::Rect,
@@ -74,7 +68,6 @@ pub struct ChipLayout {
 }
 
 /// 胶囊位于 `bar` 垂直居中、`gear_left` 左侧 8pt 处。
-#[allow(dead_code)]
 pub fn title_chip_layout(
     bar: egui::Rect,
     gear_left: f32,
@@ -110,7 +103,6 @@ pub fn title_chip_layout(
 }
 
 /// 文本宽度（指定基准 pt，经全局字号倍率；提示条与标题栏胶囊共用）。
-#[allow(dead_code)]
 pub fn text_width_at(ui: &egui::Ui, text: &str, base: f32) -> f32 {
     ui.painter()
         .layout_no_wrap(
@@ -123,7 +115,6 @@ pub fn text_width_at(ui: &egui::Ui, text: &str, base: f32) -> f32 {
 }
 
 /// 圆内上箭头（16×16 单位坐标）。
-#[allow(dead_code)]
 pub fn draw_update_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.6, color);
     painter.circle_stroke(rect.center(), rect.width() * 0.44, stroke);
@@ -147,7 +138,6 @@ pub fn draw_update_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::
 }
 
 /// × 图标（用于提示条与胶囊）。
-#[allow(dead_code)]
 pub fn draw_close_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.6, color);
     let r = rect.width() * 0.26;
@@ -162,7 +152,6 @@ pub fn draw_close_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::C
     );
 }
 
-#[allow(dead_code)]
 fn paint_action(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -193,7 +182,6 @@ fn paint_action(
 }
 
 /// 悬浮条下沿提示条：占满 `panel_w` × 36，返回命中动作。
-#[allow(dead_code)]
 pub fn draw_palette_banner(
     ui: &mut egui::Ui,
     panel_w: f32,
