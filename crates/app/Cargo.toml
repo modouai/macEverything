@@ -127,6 +127,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "tif
 # 关默认 features:本任务只用 SMAppService(注册/注销/状态)+ SMErrors(错误码),
 # block2/core-foundation/security 均用不到,不开。
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService", "SMErrors"] }
+# 应用内更新：Security framework 签名校验（版本与 objc2 0.6 同代，已在 Cargo.lock）。
+objc2-security = { version = "0.3", default-features = false, features = ["std", "CSCommon", "SecCode", "SecStaticCode", "SecRequirement"] }
+# Security 校验与 Info.plist 读取直接用到的 CoreFoundation 类型（CFURL/CFString/CFDictionary/CFRetained）。
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFURL", "CFDictionary", "CFData", "bitflags"] }
 # v2.3 Quick Look(PoC-8 验证路径):QLPreviewPanel 单例 + dataSource + NSURL 预览项。
 # 关默认 features:只需 QLPreviewPanel/QLPreviewItem 与 app-kit 桥接(其余 QuickLookUI
 # 生成模块用不到),避免拖入 PDFKit/CoreGraphics 等构建面。

@@ -25,6 +25,8 @@ pub mod dialog_navigator;
 pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_quicklook;
+#[cfg(target_os = "macos")]
+pub mod mac_update;
 /// 保存面板助手的跨平台事件/屏蔽状态与决策纯逻辑(UI 接线层与单测使用)。
 pub mod panel_assist;
 // 保存面板助手(M0 探针 + 检测先行版):与 ax_ffi 同款 cfg,保持模块一致性。
@@ -992,6 +994,95 @@ pub fn fetch_url_bytes(
     {
         let _ = (url, timeout, max_bytes);
         Err("非 macOS:网络不可用".to_owned())
+    }
+}
+
+/// 下载失败分类（`update::worker` 据此映射 `ApplyError`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    Cancelled,
+    Timeout,
+    Failed(String),
+}
+
+/// 运行中 macOS 版本（"14.6.1"；非 macOS 返回 "0.0.0"）。
+#[allow(dead_code)]
+pub fn macos_version() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::macos_version()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "0.0.0".to_owned()
+    }
+}
+
+/// 下载文件到 `dest`；语义见 `mac_update::download_file`。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn download_file(
+    url: &str,
+    dest: &std::path::Path,
+    expected_host: &str,
+    max_bytes: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &dyn Fn(u64, u64),
+    no_progress_timeout: std::time::Duration,
+) -> Result<(), DownloadError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::download_file(
+            url,
+            dest,
+            expected_host,
+            max_bytes,
+            cancel,
+            on_progress,
+            no_progress_timeout,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            url,
+            dest,
+            expected_host,
+            max_bytes,
+            cancel,
+            on_progress,
+            no_progress_timeout,
+        );
+        Err(DownloadError::Failed("非 macOS:网络不可用".to_owned()))
+    }
+}
+
+/// 文件流式 SHA-256（十六进制小写）。
+#[allow(dead_code)]
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::sha256_file(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err("非 macOS:SHA-256 不可用".to_owned())
+    }
+}
+
+/// `ditto -x -k` 解包。
+#[allow(dead_code)]
+pub fn extract_zip(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::extract_zip(zip, dest)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (zip, dest);
+        Err("非 macOS:解包不可用".to_owned())
     }
 }
 
