@@ -2535,20 +2535,24 @@ fn draw_palette(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         Some(palette::Action::UpdateOpen) => {
             log::info!("悬浮条:点击更新提示条,打开更新窗口");
             hide_palette_state(&mut s);
+            // send_palette_hide 内已调用 platform::hide_blur()，无需重复 sync_blur。
             send_palette_hide(&ctx, "打开更新窗口");
             drop(s);
-            platform::sync_blur(
-                false,
-                palette::PANEL_RADIUS_F64,
-                palette::MASCOT_STRIP as f64,
-                0.0,
-            );
             open_update_window(shared, &ctx);
             return;
         }
         Some(palette::Action::UpdateSkip(version)) => {
+            let visible_h = s.palette.visible_panel_h();
             drop(s);
+            lock_shared(shared).palette.request_input_focus();
             apply_skip_version(shared, &ctx, &version);
+            // 本分支提前 return，补做帧尾垫窗同步（面板仍可见）。
+            platform::sync_blur(
+                true,
+                palette::PANEL_RADIUS_F64,
+                palette::MASCOT_STRIP as f64,
+                visible_h as f64,
+            );
             return;
         }
         Some(palette::Action::FullWindow) => {

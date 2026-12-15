@@ -516,6 +516,13 @@ impl PaletteState {
         self.visible_panel_h
     }
 
+    /// 请求下一帧把输入焦点还给搜索框（点击提示条 × 后 egui 默认点击失焦会
+    /// 夺走焦点；复用唤起首帧的 `needs_focus` 机制）。
+    pub fn request_input_focus(&mut self) {
+        self.needs_focus = true;
+        self.ctx.request_repaint_of(self.viewport);
+    }
+
     /// 结果行图标缓存（完整窗口共用同一份：UTI 纹理键与悬浮条一致，
     /// 勿为完整窗口再开第二个 worker）。
     pub fn icons_mut(&mut self) -> &mut icons::IconCache {
@@ -3989,6 +3996,93 @@ mod tests {
             (st.natural_h - base).abs() < 0.5,
             "无提示条回到原高：got={}",
             st.natural_h
+        );
+    }
+
+    /// 提示条 ×：真实点击返回 UpdateSkip；请求输入焦点后下一帧输入框重新持焦。
+    #[test]
+    fn skip_banner_action_requests_and_restores_input_focus() {
+        use egui::{pos2, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        for _ in 0..2 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let id = st.input_id_probe.expect("搜索框 id 已记录");
+        assert!(ctx.memory(|m| m.has_focus(id)), "首帧后输入框持焦");
+
+        st.update_banner = Some("2.9.0".into());
+        for _ in 0..12 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        // 提示条位于面板最底 36px；× 中心距右缘 30（与 action 文案宽无关）。
+        let banner = egui::Rect::from_min_size(
+            pos2(0.0, MASCOT_STRIP + st.natural_h - update_bar::BAR_H),
+            egui::vec2(st.panel_w, update_bar::BAR_H),
+        );
+        let dismiss = update_bar::palette_banner_layout(banner, 0.0, 20.0)
+            .dismiss
+            .center();
+        let run = |st: &mut PaletteState, events: Vec<egui::Event>| -> Option<Action> {
+            let win_h = st
+                .last_h
+                .unwrap_or(INITIAL_H + MASCOT_STRIP)
+                .max(INITIAL_H + MASCOT_STRIP);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    egui::vec2(st.panel_w, win_h),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                action = st.draw(ui);
+            });
+            out.textures_delta.clear();
+            action
+        };
+        run(&mut st, vec![Event::PointerMoved(dismiss)]);
+        run(
+            &mut st,
+            vec![Event::PointerButton {
+                pos: dismiss,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let action = run(
+            &mut st,
+            vec![Event::PointerButton {
+                pos: dismiss,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(action, Some(Action::UpdateSkip(ref v)) if v == "2.9.0"),
+            "点击提示条 × 应返回 UpdateSkip(2.9.0)"
+        );
+
+        // 模拟点击后 egui 默认点击失焦夺走焦点；request_input_focus 下一帧还回。
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(&mut st, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(id)), "焦点已丢失");
+        st.request_input_focus();
+        run(&mut st, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(id)),
+            "请求后下一帧输入框重新持焦"
         );
     }
 }
