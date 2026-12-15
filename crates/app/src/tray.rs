@@ -761,7 +761,7 @@ mod tests {
                 update::tray_text(&UpdatePhase::Available {
                     version: "2.4.0".into()
                 }),
-                "有新版本 v2.4.0 — 前往下载"
+                "有新版本 v2.4.0 — 立即更新"
             );
         });
         with_lang(Lang::En, || {
@@ -769,7 +769,7 @@ mod tests {
                 update::tray_text(&UpdatePhase::Available {
                     version: "2.4.0".into()
                 }),
-                "Version 2.4.0 Available — Download"
+                "Version 2.4.0 Available — Update Now"
             );
         });
     }

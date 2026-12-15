@@ -2162,7 +2162,7 @@ mod tests {
         state.active_tab = SettingsTab::Advanced;
         // 快照必须携带运行期标签（绘制层读 `SettingsData.active_tab`）。
         assert_eq!(
-            SettingsData::from_state(&state, &crate::update::UpdateState::new()).active_tab,
+            SettingsData::from_state(&state, &crate::update::UpdateState::new(None)).active_tab,
             SettingsTab::Advanced
         );
         // 真实的关闭/打开只改 open；active_tab 是运行期字段，不随开合复位。
@@ -2181,7 +2181,7 @@ mod tests {
         assert_eq!(state.file.language, LanguageSetting::En);
         assert_eq!(state.active_tab, SettingsTab::Index);
         assert_eq!(
-            SettingsData::from_state(&state, &crate::update::UpdateState::new()).active_tab,
+            SettingsData::from_state(&state, &crate::update::UpdateState::new(None)).active_tab,
             SettingsTab::Index
         );
     }
@@ -2896,7 +2896,7 @@ mod tests {
                 action_error: None,
             },
         );
-        let update = crate::update::UpdateState::new();
+        let update = crate::update::UpdateState::new(None);
         let data = SettingsData::from_state(&state, &update);
         assert!(data.cli_install.observation.is_some(), "Ready 态带观测");
         assert!(!data.cli_install.busy);
@@ -3510,7 +3510,7 @@ mod tests {
         state.exclude_error = Some(ExcludeError::Daemon("daemon 未在运行".into()));
         state.panel_assist_error = Some(SettingsError::SaveFailed);
 
-        let update = crate::update::UpdateState::new();
+        let update = crate::update::UpdateState::new(None);
         let data = SettingsData::from_state(&state, &update);
         assert_eq!(data.font_size, FontSize::Large);
         assert!(!data.autostart, "审批中显示为关");
@@ -3771,7 +3771,7 @@ mod tests {
     fn settings_data_exposes_update_state() {
         let mut state = test_state();
         state.file.check_updates = false;
-        let update = crate::update::UpdateState::new();
+        let update = crate::update::UpdateState::new(None);
         let data = SettingsData::from_state(&state, &update);
         assert!(!data.check_updates);
         assert_eq!(data.update, crate::update::UpdatePhase::Idle);

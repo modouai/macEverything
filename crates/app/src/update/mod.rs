@@ -6,14 +6,17 @@
 
 pub mod install;
 pub mod manifest;
+pub mod state;
+
+#[allow(unused_imports)] // 下载/安装流程（后续任务）消费这些类型
+pub use state::{ApplyError, UpdateEvent, UpdateEventKind, UpdatePhase, UpdateState, WATCHDOG};
 
 #[allow(unused_imports)] // 更新窗口与下载流程（后续任务）消费这些类型
 pub use manifest::{
     evaluate, AvailableRelease, CheckOutcome, NoteItem, NoteTag, Notes, Release, Version,
 };
 
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 官网版本清单（单一固定地址；开发可用环境变量覆盖）。
 pub const MANIFEST_URL: &str = "https://maceverything.modouai.dev/version.json";
@@ -24,10 +27,6 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 不变量：平台侧抓取的总等待上限为 `REQUEST_TIMEOUT + 2s`（12 秒），必须小于
 /// [`WATCHDOG`]；否则合法的慢请求会在结果返回前被看门狗判超时并丢弃。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// 无回调看门狗（UI 侧兜底，避免状态卡在 Checking）。
-///
-/// 必须大于平台抓取的 `REQUEST_TIMEOUT + 2s`（见 [`REQUEST_TIMEOUT`]）。
-pub const WATCHDOG: Duration = Duration::from_secs(15);
 /// 响应体上限。
 pub const MAX_BODY: usize = 64 * 1024;
 /// 下载包字节上限（与清单校验一致）。
@@ -36,114 +35,6 @@ pub const MAX_PACKAGE_BYTES: u64 = manifest::MAX_PACKAGE_BYTES;
 /// 下载无进度超时：连续这么久没有新字节即判超时。
 #[allow(dead_code)] // 下载流程（后续任务）消费
 pub const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// 更新检查阶段（UI 唯一状态源）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdatePhase {
-    Idle,
-    Checking,
-    UpToDate,
-    Available { version: String },
-    Failed,
-}
-
-/// 检查状态机：同一时刻至多一个在途请求，15 秒无结果自动失败。
-#[derive(Debug)]
-pub struct UpdateState {
-    phase: UpdatePhase,
-    rx: Option<Receiver<CheckOutcome>>,
-    started_at: Option<Instant>,
-}
-
-impl UpdateState {
-    pub fn new() -> Self {
-        Self {
-            phase: UpdatePhase::Idle,
-            rx: None,
-            started_at: None,
-        }
-    }
-
-    pub fn phase(&self) -> &UpdatePhase {
-        &self.phase
-    }
-
-    pub fn begin(&mut self) -> Option<Sender<CheckOutcome>> {
-        self.begin_at(Instant::now())
-    }
-
-    pub fn begin_at(&mut self, now: Instant) -> Option<Sender<CheckOutcome>> {
-        if self.rx.is_some() {
-            return None;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.started_at = Some(now);
-        self.phase = UpdatePhase::Checking;
-        Some(tx)
-    }
-
-    pub fn tick(&mut self) -> bool {
-        self.tick_at(Instant::now())
-    }
-
-    pub fn tick_at(&mut self, now: Instant) -> bool {
-        if self.rx.is_none() {
-            return false;
-        }
-        // 看门狗先于收结果：超过 15 秒的迟到结果一律丢弃。
-        if self
-            .started_at
-            .is_some_and(|started| now.saturating_duration_since(started) >= WATCHDOG)
-        {
-            self.rx = None;
-            self.started_at = None;
-            self.phase = UpdatePhase::Failed;
-            log::warn!("检查更新超时({} 秒无结果)", WATCHDOG.as_secs());
-            return true;
-        }
-        let Some(rx) = self.rx.take() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                self.started_at = None;
-                self.phase = match outcome {
-                    CheckOutcome::UpToDate => UpdatePhase::UpToDate,
-                    CheckOutcome::Available { version, .. } => UpdatePhase::Available { version },
-                    CheckOutcome::Failed(detail) => {
-                        log::warn!("检查更新失败: {detail}");
-                        UpdatePhase::Failed
-                    }
-                };
-                true
-            }
-            Err(TryRecvError::Empty) => {
-                self.rx = Some(rx);
-                false
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.started_at = None;
-                self.phase = UpdatePhase::Failed;
-                log::warn!("检查更新工作线程异常退出(无结果)");
-                true
-            }
-        }
-    }
-
-    pub fn spawn_failed(&mut self, detail: String) {
-        self.rx = None;
-        self.started_at = None;
-        self.phase = UpdatePhase::Failed;
-        log::warn!("检查更新工作线程启动失败: {detail}");
-    }
-}
-
-impl Default for UpdateState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// 挂机期定时自动检查间隔。
 ///
@@ -225,21 +116,37 @@ pub fn status_text(phase: &UpdatePhase) -> String {
         UpdatePhase::Checking => s.update_status_checking.to_owned(),
         UpdatePhase::UpToDate => s.update_status_up_to_date.to_owned(),
         UpdatePhase::Available { version } => crate::i18n::format::update_available(version),
+        UpdatePhase::Downloading { received, total } => {
+            crate::i18n::format::update_status_downloading(*received, *total)
+        }
+        UpdatePhase::Verifying { .. } => s.update_status_verifying.to_owned(),
+        UpdatePhase::Installing { .. } => s.update_status_installing.to_owned(),
+        UpdatePhase::DownloadFailed { .. } => s.update_status_failed_apply.to_owned(),
         UpdatePhase::Failed => s.update_status_failed.to_owned(),
     }
 }
 
 /// 设置页版本行动作文案。
 pub fn action_text(phase: &UpdatePhase) -> &'static str {
+    let s = crate::i18n::s();
     match phase {
-        UpdatePhase::Available { .. } => crate::i18n::s().update_action_download,
-        _ => crate::i18n::s().update_action_check,
+        UpdatePhase::Available { .. } | UpdatePhase::DownloadFailed { .. } => {
+            s.update_action_update_now
+        }
+        UpdatePhase::Downloading { .. } => s.update_action_show_progress,
+        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => {
+            s.update_action_installing
+        }
+        _ => s.update_action_check,
     }
 }
 
 /// 设置页版本行动作是否可点。
 pub fn action_enabled(phase: &UpdatePhase) -> bool {
-    !matches!(phase, UpdatePhase::Checking)
+    !matches!(
+        phase,
+        UpdatePhase::Checking | UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. }
+    )
 }
 
 /// 托盘更新项文案。
@@ -247,14 +154,73 @@ pub fn tray_text(phase: &UpdatePhase) -> String {
     let s = crate::i18n::s();
     match phase {
         UpdatePhase::Checking => s.tray_checking.to_owned(),
-        UpdatePhase::Available { version } => crate::i18n::format::tray_update_available(version),
+        UpdatePhase::Available { version } | UpdatePhase::DownloadFailed { version, .. } => {
+            crate::i18n::format::tray_update_available(version)
+        }
+        UpdatePhase::Downloading { received, total } => {
+            crate::i18n::format::update_status_downloading(*received, *total)
+        }
+        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => {
+            s.update_status_installing.to_owned()
+        }
         _ => s.tray_check_update.to_owned(),
     }
 }
 
 /// 托盘更新项是否可点。
 pub fn tray_enabled(phase: &UpdatePhase) -> bool {
-    !matches!(phase, UpdatePhase::Checking)
+    !matches!(
+        phase,
+        UpdatePhase::Checking | UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. }
+    )
+}
+
+/// 下载/安装失败原因文案。
+#[allow(dead_code)] // 更新窗口（后续任务）消费
+pub fn apply_error_text(err: ApplyError) -> &'static str {
+    let s = crate::i18n::s();
+    match err {
+        ApplyError::Cancelled => s.update_status_failed_apply,
+        ApplyError::Network => s.update_reason_network,
+        ApplyError::Timeout => s.update_reason_timeout,
+        ApplyError::SizeMismatch
+        | ApplyError::HashMismatch
+        | ApplyError::Extract
+        | ApplyError::Other => s.update_reason_verify,
+        ApplyError::Signature => s.update_reason_signature,
+        ApplyError::VersionMismatch => s.update_reason_version,
+        ApplyError::Stage | ApplyError::Helper | ApplyError::Swap => s.update_reason_install,
+        ApplyError::StopDaemon => s.update_reason_stop_daemon,
+    }
+}
+
+/// 无法应用内安装的原因文案。
+#[allow(dead_code)] // 更新窗口（后续任务）消费
+pub fn install_block_text(block: crate::update::install::InstallBlock) -> &'static str {
+    use crate::update::install::InstallBlock as B;
+    let s = crate::i18n::s();
+    match block {
+        B::NoBundle => s.update_block_no_bundle,
+        B::Translocated => s.update_block_translocated,
+        B::RemovableVolume => s.update_block_removable,
+        B::ReadOnlyVolume => s.update_block_readonly,
+        B::NotWritable => s.update_block_not_writable,
+        B::AdHocSigned => s.update_block_adhoc,
+        B::NoAtomicSwap => s.update_block_no_swap,
+        B::NotEnoughSpace => s.update_reason_space,
+    }
+}
+
+/// 说明标签文案；`None` = 不画标签。
+#[allow(dead_code)] // 更新窗口（后续任务）消费
+pub fn note_tag_text(tag: NoteTag) -> Option<&'static str> {
+    let s = crate::i18n::s();
+    match tag {
+        NoteTag::New => Some(s.update_note_new),
+        NoteTag::Improve => Some(s.update_note_improve),
+        NoteTag::Fix => Some(s.update_note_fix),
+        NoteTag::Other => None,
+    }
 }
 
 #[cfg(test)]
@@ -270,96 +236,6 @@ mod tests {
     #[test]
     fn current_version_is_parseable() {
         assert!(Version::parse(CURRENT_VERSION).is_ok());
-    }
-
-    #[test]
-    fn state_machine_accepts_one_result_and_rejects_concurrent_checks() {
-        let t0 = Instant::now();
-        let mut state = UpdateState::new();
-        assert_eq!(state.phase(), &UpdatePhase::Idle);
-
-        let tx = state.begin_at(t0).expect("首次检查应开始");
-        assert!(state.begin_at(t0).is_none(), "检查中不得并发");
-        assert_eq!(state.phase(), &UpdatePhase::Checking);
-
-        tx.send(CheckOutcome::Available {
-            version: "2.4.0".into(),
-            release: None,
-        })
-        .unwrap();
-        assert!(state.tick_at(t0 + Duration::from_millis(1)));
-        assert_eq!(
-            state.phase(),
-            &UpdatePhase::Available {
-                version: "2.4.0".into()
-            }
-        );
-        assert!(
-            !state.tick_at(t0 + Duration::from_secs(1)),
-            "无在途请求不变化"
-        );
-    }
-
-    #[test]
-    fn watchdog_fails_after_timeout_and_discards_queued_result() {
-        let t0 = Instant::now();
-        let mut state = UpdateState::new();
-        let tx = state.begin_at(t0).unwrap();
-
-        assert!(!state.tick_at(t0 + Duration::from_secs(14)));
-        // 结果在看门狗到点前已入队：tick 必须优先判超时并丢弃它。
-        tx.send(CheckOutcome::Available {
-            version: "9.9.9".into(),
-            release: None,
-        })
-        .unwrap();
-        assert!(state.tick_at(t0 + WATCHDOG));
-        assert_eq!(state.phase(), &UpdatePhase::Failed);
-
-        let _ = tx.send(CheckOutcome::Available {
-            version: "9.9.9".into(),
-            release: None,
-        });
-        assert!(
-            !state.tick_at(t0 + Duration::from_secs(16)),
-            "超时后忽略迟到结果"
-        );
-        assert_eq!(state.phase(), &UpdatePhase::Failed);
-    }
-
-    #[test]
-    fn spawn_failure_and_timeout_allow_retry() {
-        let t0 = Instant::now();
-        let mut state = UpdateState::new();
-
-        let _tx = state.begin_at(t0).unwrap();
-        state.spawn_failed("boom".into());
-        assert_eq!(state.phase(), &UpdatePhase::Failed);
-
-        let tx = state
-            .begin_at(t0 + Duration::from_secs(1))
-            .expect("启动失败后应可重试");
-        tx.send(CheckOutcome::UpToDate).unwrap();
-        assert!(state.tick_at(t0 + Duration::from_secs(2)));
-        assert_eq!(state.phase(), &UpdatePhase::UpToDate);
-
-        let _tx = state.begin_at(t0 + Duration::from_secs(3)).unwrap();
-        assert!(state.tick_at(t0 + Duration::from_secs(3) + WATCHDOG));
-        assert_eq!(state.phase(), &UpdatePhase::Failed);
-
-        assert!(
-            state.begin_at(t0 + Duration::from_secs(20)).is_some(),
-            "看门狗超时后应可重试"
-        );
-    }
-
-    #[test]
-    fn disconnected_worker_fails_without_hanging() {
-        let mut state = UpdateState::new();
-        let tx = state.begin_at(Instant::now()).unwrap();
-        drop(tx);
-        assert!(state.tick_at(Instant::now()));
-        assert_eq!(state.phase(), &UpdatePhase::Failed);
     }
 
     #[test]
@@ -384,7 +260,7 @@ mod tests {
             assert_eq!(action_text(&UpdatePhase::Idle), "检查更新");
             assert_eq!(action_text(&UpdatePhase::Checking), "检查更新");
             assert_eq!(action_text(&UpdatePhase::UpToDate), "检查更新");
-            assert_eq!(action_text(&available()), "前往下载");
+            assert_eq!(action_text(&available()), "立即更新");
             assert_eq!(action_text(&UpdatePhase::Failed), "检查更新");
 
             // 可点性：仅检查中禁用。
@@ -398,8 +274,48 @@ mod tests {
             assert_eq!(tray_text(&UpdatePhase::Idle), "检查更新…");
             assert_eq!(tray_text(&UpdatePhase::Checking), "检查中…");
             assert_eq!(tray_text(&UpdatePhase::UpToDate), "检查更新…");
-            assert_eq!(tray_text(&available()), "有新版本 v2.4.0 — 前往下载");
+            assert_eq!(tray_text(&available()), "有新版本 v2.4.0 — 立即更新");
             assert_eq!(tray_text(&UpdatePhase::Failed), "检查更新…");
+
+            let downloading = UpdatePhase::Downloading {
+                received: 470,
+                total: 1000,
+            };
+            assert_eq!(status_text(&downloading), "正在下载更新 47%");
+            assert_eq!(action_text(&downloading), "查看进度");
+            assert!(action_enabled(&downloading));
+            assert_eq!(tray_text(&downloading), "正在下载更新 47%");
+            assert!(tray_enabled(&downloading));
+
+            let verifying = UpdatePhase::Verifying {
+                version: "2.4.0".into(),
+            };
+            assert_eq!(status_text(&verifying), "正在校验更新包…");
+            assert_eq!(action_text(&verifying), "安装中…");
+            assert!(!action_enabled(&verifying));
+            assert!(!tray_enabled(&verifying));
+
+            let installing = UpdatePhase::Installing {
+                version: "2.4.0".into(),
+            };
+            assert_eq!(status_text(&installing), "正在安装更新…");
+            assert_eq!(tray_text(&installing), "正在安装更新…");
+            assert!(!tray_enabled(&installing));
+
+            let failed = UpdatePhase::DownloadFailed {
+                version: "2.4.0".into(),
+                reason: ApplyError::Network,
+            };
+            assert_eq!(status_text(&failed), "更新失败，请稍后重试");
+            assert_eq!(action_text(&failed), "立即更新");
+            assert!(action_enabled(&failed));
+            assert_eq!(tray_text(&failed), "有新版本 v2.4.0 — 立即更新");
+            assert_eq!(
+                apply_error_text(ApplyError::Network),
+                "下载失败，请检查网络后重试"
+            );
+            assert_eq!(note_tag_text(NoteTag::New), Some("新增"));
+            assert_eq!(note_tag_text(NoteTag::Other), None);
 
             assert!(tray_enabled(&UpdatePhase::Idle));
             assert!(!tray_enabled(&UpdatePhase::Checking));
@@ -421,7 +337,7 @@ mod tests {
             assert_eq!(action_text(&UpdatePhase::Idle), "Check for Updates");
             assert_eq!(action_text(&UpdatePhase::Checking), "Check for Updates");
             assert_eq!(action_text(&UpdatePhase::UpToDate), "Check for Updates");
-            assert_eq!(action_text(&available()), "Download");
+            assert_eq!(action_text(&available()), "Update Now");
             assert_eq!(action_text(&UpdatePhase::Failed), "Check for Updates");
 
             assert!(action_enabled(&UpdatePhase::Idle));
@@ -435,9 +351,49 @@ mod tests {
             assert_eq!(tray_text(&UpdatePhase::UpToDate), "Check for Updates…");
             assert_eq!(
                 tray_text(&available()),
-                "Version 2.4.0 Available — Download"
+                "Version 2.4.0 Available — Update Now"
             );
             assert_eq!(tray_text(&UpdatePhase::Failed), "Check for Updates…");
+
+            let downloading = UpdatePhase::Downloading {
+                received: 470,
+                total: 1000,
+            };
+            assert_eq!(status_text(&downloading), "Downloading update 47%");
+            assert_eq!(action_text(&downloading), "Show Progress");
+            assert!(action_enabled(&downloading));
+            assert_eq!(tray_text(&downloading), "Downloading update 47%");
+            assert!(tray_enabled(&downloading));
+
+            let verifying = UpdatePhase::Verifying {
+                version: "2.4.0".into(),
+            };
+            assert_eq!(status_text(&verifying), "Verifying update…");
+            assert_eq!(action_text(&verifying), "Installing…");
+            assert!(!action_enabled(&verifying));
+            assert!(!tray_enabled(&verifying));
+
+            let installing = UpdatePhase::Installing {
+                version: "2.4.0".into(),
+            };
+            assert_eq!(status_text(&installing), "Installing update…");
+            assert_eq!(tray_text(&installing), "Installing update…");
+            assert!(!tray_enabled(&installing));
+
+            let failed = UpdatePhase::DownloadFailed {
+                version: "2.4.0".into(),
+                reason: ApplyError::Network,
+            };
+            assert_eq!(status_text(&failed), "Update failed. Try again later.");
+            assert_eq!(action_text(&failed), "Update Now");
+            assert!(action_enabled(&failed));
+            assert_eq!(tray_text(&failed), "Version 2.4.0 Available — Update Now");
+            assert_eq!(
+                apply_error_text(ApplyError::Network),
+                "Download failed. Check your network and try again."
+            );
+            assert_eq!(note_tag_text(NoteTag::Improve), Some("Improved"));
+            assert_eq!(note_tag_text(NoteTag::Other), None);
 
             assert!(tray_enabled(&UpdatePhase::Idle));
             assert!(!tray_enabled(&UpdatePhase::Checking));

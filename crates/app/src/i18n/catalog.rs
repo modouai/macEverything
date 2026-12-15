@@ -5,6 +5,7 @@
 macro_rules! catalog {
     ($( $field:ident : $zh:literal / $en:literal ),* $(,)?) => {
         #[derive(Debug, Clone, Copy)]
+        #[allow(dead_code)] // 更新窗口等新增文案暂未被旧 UI 消费
         pub struct Strings {
             $( pub $field: &'static str, )*
         }
@@ -114,6 +115,37 @@ catalog! {
     update_status_failed: "检查失败，请稍后重试" / "Couldn't check for updates. Try again later.",
     update_action_check: "检查更新" / "Check for Updates",
     update_action_download: "前往下载" / "Download",
+    update_window_title: "软件更新" / "Software Update",
+    update_action_update_now: "立即更新" / "Update Now",
+    update_action_show_progress: "查看进度" / "Show Progress",
+    update_action_installing: "安装中…" / "Installing…",
+    update_status_verifying: "正在校验更新包…" / "Verifying update…",
+    update_status_installing: "正在安装更新…" / "Installing update…",
+    update_status_failed_apply: "更新失败，请稍后重试" / "Update failed. Try again later.",
+    update_btn_skip: "跳过此版本" / "Skip This Version",
+    update_btn_later: "稍后提醒" / "Remind Me Later",
+    update_btn_install: "下载并安装" / "Install and Update",
+    update_btn_cancel: "取消" / "Cancel",
+    update_btn_retry: "重试" / "Retry",
+    update_link_changelog: "查看完整更新日志" / "View full changelog",
+    update_note_new: "新增" / "New",
+    update_note_improve: "改进" / "Improved",
+    update_note_fix: "修复" / "Fixed",
+    update_reason_network: "下载失败，请检查网络后重试" / "Download failed. Check your network and try again.",
+    update_reason_timeout: "下载超时，请检查网络后重试" / "Download timed out. Check your network and try again.",
+    update_reason_verify: "安装包校验失败" / "Update package failed verification.",
+    update_reason_signature: "安装包签名校验失败" / "Update package signature verification failed.",
+    update_reason_version: "安装包版本不符" / "Update package version mismatch.",
+    update_reason_space: "磁盘空间不足" / "Not enough disk space.",
+    update_reason_stop_daemon: "无法停止引擎，请稍后重试" / "Couldn't stop the index engine. Try again later.",
+    update_reason_install: "安装失败，请稍后重试" / "Couldn't install the update. Try again later.",
+    update_block_no_bundle: "当前不是应用包形态，无法自动更新。请前往官网下载安装包。" / "Auto-update is unavailable in this build. Download the installer from the website.",
+    update_block_translocated: "macEverything 正在从隔离位置运行，请前往官网下载安装包。" / "macEverything is running from an isolated location. Download the installer from the website.",
+    update_block_removable: "macEverything 正在从磁盘映像或外置卷运行，请先移到「应用程序」文件夹。" / "macEverything is running from a disk image or external volume. Move it to Applications first.",
+    update_block_readonly: "当前卷为只读，无法自动更新。请前往官网下载安装包。" / "The current volume is read-only. Download the installer from the website.",
+    update_block_not_writable: "当前安装位置不可写，请前往官网下载安装包。" / "The current install location isn't writable. Download the installer from the website.",
+    update_block_adhoc: "开发构建不支持应用内更新。" / "Development builds don't support in-app updates.",
+    update_block_no_swap: "当前文件系统不支持自动更新，请前往官网下载安装包。" / "This file system doesn't support auto-update. Download the installer from the website.",
     tray_check_update: "检查更新…" / "Check for Updates…",
     tray_checking: "检查中…" / "Checking…",
     // 字号档

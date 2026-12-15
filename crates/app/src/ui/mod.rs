@@ -979,6 +979,7 @@ impl App {
         let hotkey_note = hotkey.note().cloned();
         // 自动检查更新（默认开启）：先记账再移动 settings_file。
         let auto_update = settings_file.check_updates;
+        let skipped_version = settings_file.skipped_version.clone();
         // 保存面板助手:开关开且未授权 → 提示一次(仅 log + 托盘项,不弹窗;
         // design §3.2;托盘菜单项由 tray::install 在本调用前按同一条件挂载)。
         let panel_assist_trusted = crate::platform::panel_assist_trusted();
@@ -1006,7 +1007,7 @@ impl App {
                 hotkey_snapshot,
             ),
             theme: theme::ThemeFollow::new(theme, theme::CHECK_INTERVAL),
-            update: update::UpdateState::new(),
+            update: update::UpdateState::new(skipped_version),
             palette_visible: false, // 启动隐藏(产品形态:四窗皆隐,仅菜单栏图标)
             overlay: overlay::OverlayState::new(cc.egui_ctx.clone(), paths.clone()),
             panel_assist_enabled,
