@@ -143,16 +143,88 @@ fn line_height(ui: &egui::Ui, base: f32) -> f32 {
         .y
 }
 
+/// 更新说明内容（与 `measure_notes_height` 同一版式，改动须两处同步）。
+fn draw_notes_content(
+    ui: &mut egui::Ui,
+    newer: &[update::Release],
+    en: bool,
+    pal: &SettingsPalette,
+    up: &UpdatePalette,
+) {
+    for (gi, rel) in newer.iter().enumerate() {
+        if gi > 0 {
+            ui.add_space(NOTES_GROUP_GAP);
+            let r = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
+                egui::CornerRadius::ZERO,
+                pal.divider,
+            );
+            ui.add_space(NOTES_GROUP_GAP);
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("v{}", rel.version))
+                    .font(ui_font::id(13.0))
+                    .color(pal.text_primary)
+                    .strong(),
+            );
+            if !rel.date.is_empty() {
+                ui.add_space(VERSION_GAP);
+                ui.label(
+                    egui::RichText::new(&rel.date)
+                        .font(ui_font::id(11.5))
+                        .color(pal.text_secondary),
+                );
+            }
+        });
+        ui.add_space(VERSION_GAP);
+        for (ii, item) in rel.notes.for_lang(en).iter().enumerate() {
+            if ii > 0 {
+                ui.add_space(NOTES_ITEM_GAP);
+            }
+            ui.horizontal_top(|ui| {
+                if let Some(tag) = update::note_tag_text(item.tag) {
+                    let (bg, fg) = match item.tag {
+                        update::NoteTag::New => (up.tag_new_fill, up.tag_new_text),
+                        update::NoteTag::Improve => (up.tag_improve_fill, up.tag_improve_text),
+                        update::NoteTag::Fix => (up.tag_fix_fill, up.tag_fix_text),
+                        update::NoteTag::Other => (up.tag_fix_fill, up.tag_fix_text),
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(TAG_PAD_X, TAG_PAD_Y))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(tag).font(ui_font::id(11.0)).color(fg));
+                        });
+                    ui.add_space(TAG_GAP);
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.text)
+                            .font(ui_font::id(13.0))
+                            .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+    }
+}
+
 /// 说明卡内容的自然高度（不含卡片上下内边距；全部用 painter 按卡片内宽实测换行）。
 fn measure_notes_height(ui: &egui::Ui, newer: &[update::Release], en: bool, inner_w: f32) -> f32 {
     let line13 = line_height(ui, 13.0);
     let line11 = line_height(ui, 11.0);
+    // 版本行用 `Ui::horizontal`：其初始高度为 `spacing.interact_size.y`（不小于 13pt 行高）。
+    let version_row_h = line13.max(ui.spacing().interact_size.y);
     let mut h = 0.0_f32;
     for (gi, rel) in newer.iter().enumerate() {
         if gi > 0 {
             h += NOTES_GROUP_GAP + 1.0 + NOTES_GROUP_GAP; // 分隔线上下留白 + 1px 线
         }
-        h += line13 + VERSION_GAP; // 版本行 + 与条目的间距
+        h += version_row_h + VERSION_GAP; // 版本行 + 与条目的间距
         for (ii, item) in rel.notes.for_lang(en).iter().enumerate() {
             if ii > 0 {
                 h += NOTES_ITEM_GAP;
@@ -569,80 +641,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                     .id_salt("update-notes")
                     .max_height(inner_h)
                     .show(&mut child, |ui| {
-                        for (gi, rel) in newer.iter().enumerate() {
-                            if gi > 0 {
-                                ui.add_space(NOTES_GROUP_GAP);
-                                let r = ui.available_rect_before_wrap();
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
-                                    egui::CornerRadius::ZERO,
-                                    pal.divider,
-                                );
-                                ui.add_space(NOTES_GROUP_GAP);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("v{}", rel.version))
-                                        .font(ui_font::id(13.0))
-                                        .color(pal.text_primary)
-                                        .strong(),
-                                );
-                                if !rel.date.is_empty() {
-                                    ui.add_space(VERSION_GAP);
-                                    ui.label(
-                                        egui::RichText::new(&rel.date)
-                                            .font(ui_font::id(11.5))
-                                            .color(pal.text_secondary),
-                                    );
-                                }
-                            });
-                            ui.add_space(VERSION_GAP);
-                            for (ii, item) in rel.notes.for_lang(en).iter().enumerate() {
-                                if ii > 0 {
-                                    ui.add_space(NOTES_ITEM_GAP);
-                                }
-                                ui.horizontal_top(|ui| {
-                                    if let Some(tag) = update::note_tag_text(item.tag) {
-                                        let (bg, fg) = match item.tag {
-                                            update::NoteTag::New => {
-                                                (up.tag_new_fill, up.tag_new_text)
-                                            }
-                                            update::NoteTag::Improve => {
-                                                (up.tag_improve_fill, up.tag_improve_text)
-                                            }
-                                            update::NoteTag::Fix => {
-                                                (up.tag_fix_fill, up.tag_fix_text)
-                                            }
-                                            update::NoteTag::Other => {
-                                                (up.tag_fix_fill, up.tag_fix_text)
-                                            }
-                                        };
-                                        egui::Frame::NONE
-                                            .fill(bg)
-                                            .corner_radius(egui::CornerRadius::same(5))
-                                            .inner_margin(egui::Margin::symmetric(
-                                                TAG_PAD_X, TAG_PAD_Y,
-                                            ))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(tag)
-                                                        .font(ui_font::id(11.0))
-                                                        .color(fg),
-                                                );
-                                            });
-                                        ui.add_space(TAG_GAP);
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&item.text)
-                                                .font(ui_font::id(13.0))
-                                                .color(pal.text_primary),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                            }
-                        }
+                        draw_notes_content(ui, newer, en, &pal, &up);
                     });
             }
         }
@@ -1039,6 +1038,75 @@ mod tests {
             egui::pos2(PAD_X, 48.0),
             egui::pos2(UPDATE_W - PAD_X, UPDATE_H - 20.0),
         )
+    }
+
+    /// 说明卡自然高度测量与真实渲染内容高度一致：测量偏小会让最后一行被
+    /// ScrollArea 裁切（曾因版本行 `Ui::horizontal` 取 `interact_size.y` 高 20
+    /// 而 `line_height(13)` 只算 15，短少 5pt 裁掉条目文字）。
+    #[test]
+    fn notes_measure_matches_rendered_content_height() {
+        let ctx = egui::Context::default();
+        crate::ui::install_ui_fonts(&ctx, true);
+        use crate::update::manifest::{NoteItem, NoteTag, Notes};
+        let newer = vec![update::Release {
+            version: "2.9.0".into(),
+            date: "2026-12-15".into(),
+            size: 1,
+            sha256: String::new(),
+            url: String::new(),
+            min_macos: None,
+            notes: Notes {
+                zh: vec![
+                    NoteItem {
+                        tag: NoteTag::New,
+                        text:
+                            "应用内更新：发现新版本后在悬浮条与完整窗口提示，点击即可下载并安装。"
+                                .into(),
+                    },
+                    NoteItem {
+                        tag: NoteTag::Improve,
+                        text: "优化磁盘读写性能。".into(),
+                    },
+                ],
+                en: vec![],
+            },
+        }];
+        let inner_w = (UPDATE_W - PAD_X * 2.0) - NOTES_PAD_X * 2.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(UPDATE_W, UPDATE_H),
+            )),
+            ..Default::default()
+        };
+        let mut measured = 0.0;
+        let mut content = 0.0;
+        let pal = st::palette(false);
+        let up = update_tokens::palette(false);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(inner_w, 1000.0),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            measured = measure_notes_height(&child, &newer, false, inner_w);
+            let out = egui::ScrollArea::vertical()
+                .id_salt("update-notes-test")
+                .max_height(measured)
+                .show(&mut child, |ui| {
+                    draw_notes_content(ui, &newer, false, &pal, &up);
+                });
+            content = out.content_size.y;
+        });
+        out.textures_delta.clear();
+        assert!(
+            (content - measured).abs() <= 0.5,
+            "measured={measured} content={content}"
+        );
     }
 
     fn assert_no_overlap(layout: &VerticalLayout, body: egui::Rect) {
