@@ -160,10 +160,14 @@ bash scripts/bench.sh /tmp/mce-bench 1000000   # 六项:首扫/查询 P99/拼音
 - 版本号：`Cargo.toml` 的 `[workspace.package].version`（写入 `Info.plist` 与 DMG 文件名）。
 - 本地开发：`bash scripts/bundle.sh` 默认 ad-hoc 签名。
 - Developer ID 构建：`MACEEVERYTHING_SIGN_IDENTITY="Developer ID Application: ..." bash scripts/bundle.sh`（hardened runtime + timestamp）。
-- 一键发布：`bash scripts/release.sh`（ZIP 公证 → staple App → 生成 DMG → 签名/公证/staple → SHA256）。
+- 一键发布：`bash scripts/release.sh`（ZIP 公证 → staple App → 用 stapled App 重打分发 ZIP 并检查 25 MiB 上限 → 生成 DMG → 签名/公证/staple → SHA256）。
 - 公证凭据：优先 keychain profile（默认 `maceverything-notary`；先执行 `xcrun notarytool store-credentials`），钥匙串锁定时回落到 `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD`。
-- 产物：`release/macEverything-<version>.dmg`（+ `.sha256`）与 `.zip`（公证中间产物）。
+- 产物：`release/macEverything-<version>.dmg`（+ `.sha256`）与 `release/macEverything-<version>.zip`（stapled 分发包，供应用内更新；+ `.zip.sha256`）。
 - 验收：`spctl --assess --type execute`（App）、`spctl --assess --type open --context context:primary-signature`（DMG）、`xcrun stapler validate`、`hdiutil verify`。
+- 分发 ZIP：`release.sh` 在 App staple 后用 stapled 的 App 重打 `release/macEverything-<version>.zip`（带 `.zip.sha256`），供应用内更新使用。
+- 站点仓发版：把 DMG、ZIP 与 `.sha256` 复制到站点仓 `downloads/`；在 `version.json` 的 `releases` 顶部加条目（`version`、`date`、`size`、`sha256`、`url`、可选 `min_macos`、中英文 `notes`），保留最近 5 条；顶层 `version` 与 `releases[0].version` 一致。提高 `LSMinimumSystemVersion` 时同步填 `min_macos`。`python3 scripts/check_seo.py` 校验清单与文件一致。
+- 25 MiB 上限：Cloudflare Pages 单文件上限 25 MiB（不随计划放宽），`release.sh` 超限即失败。超限时迁移到 R2：站点 `wrangler.toml` 加 `[[r2_buckets]]`，`functions/downloads/[[path]].js` 改为从 R2 流式读取（补 HEAD、Range/206、404）；下载 URL 不变，应用与清单无需改动。
+- 更新验收：`MACEEVERYTHING_UPDATE_URL=https://<host>/version.json cargo run -p macEverything-app` 可指向测试清单；应用内安装只在 Developer ID 签名且位于可写位置的 `.app` 上可用。
 
 ## v2 方向(未排期)
 

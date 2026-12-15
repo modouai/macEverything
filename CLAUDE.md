@@ -26,7 +26,7 @@ cargo test -p engine --test fsevents_live -- --ignored    # FSEvents 实机集�
 
 **声明完成前必须全绿**：`fmt --check && clippy -D warnings && test` 三门禁同时通过。改动涉及 daemon/增量逻辑后另跑实机冒烟（`docs/development.md` 有完整脚本，用 `HOME=/tmp/mce-dev MCE_ROOTS=...` 隔离环境，不碰真实数据目录）。
 
-图形界面：`bash scripts/bundle.sh`（构建 + 组装 .app + ad-hoc 签名 → `release/macEverything.app`）；对外分发 `bash scripts/release.sh`（Developer ID 签名 + 公证 + DMG + 同步站点仓 `version.json`）。
+图形界面：`bash scripts/bundle.sh`（构建 + 组装 .app + ad-hoc 签名 → `release/macEverything.app`）；对外分发 `bash scripts/release.sh`（Developer ID 签名 + 公证 + DMG + ZIP 与 25 MiB 检查）。
 
 基准：`bash scripts/bench.sh /tmp/mce-bench 1000000`（六项基准（含拼音 P99），自动隔离环境）。
 
@@ -38,7 +38,7 @@ cargo test -p engine --test fsevents_live -- --ignored    # FSEvents 实机集�
 - `protocol` — 协议契约的唯一真相（消息/编解码/校验/版本），cli 与 app 共用。
 - `client` — 客户端承载层的唯一行为真相（连接/按需 stat/离线降级/状态常量），cli 与 app 共用。
 - `cli` — daemon（冷启动编排/增量循环/落盘锁）+ 五子命令 `start/stop/query/status/exclude`（含离线降级）。
-- `app` — GUI：悬浮条（⌥Space）+ 完整结果窗口（⌥⇧F）双视口、托盘、全局热键、开机自启、引擎拉起（`engine_launcher.rs`）、发现新版本（`update.rs`）、i18n。
+- `app` — GUI：悬浮条（⌥Space）+ 完整结果窗口（⌥⇧F）双视口、托盘、全局热键、开机自启、引擎拉起（`engine_launcher.rs`）、应用内更新（`update/`、`platform/mac_update.rs`、`ui/update_window.rs`）、i18n。
 
 核心设计：FSEvents 事件只是提示，daemon 收到后重读该目录、与索引 diff，始终以磁盘为准；任何增量改动不得信任 FSEvents 的单事件语义。
 
@@ -70,6 +70,6 @@ GUI 平台层（ADR-8，改动前先读 `docs/specs/v2-ui/tech.md`）：悬浮�
 
 1. **升版**：改 `[workspace.package].version`（严格 `major.minor.patch`）。
 2. **三门禁**：`cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`。
-3. **出包**：`bash scripts/release.sh` —— Developer ID 签名 + 公证 + staple + DMG + SHA256。
+3. **出包**：`bash scripts/release.sh` —— Developer ID 签名 + 公证 + staple + DMG + SHA256。`release.sh` 同时产出带 `.zip.sha256` 的 ZIP 并检查 25 MiB 上限；把 DMG/ZIP 复制到站点仓 `downloads/`，在 `version.json` 的 `releases` 顶部加条目（含中英文 `notes`），跑 `python3 scripts/check_seo.py`。
 4. **验收**：本机安装新包确认「关于」页版本号。
 
