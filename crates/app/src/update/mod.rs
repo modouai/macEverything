@@ -1,7 +1,14 @@
 //! 发现新版本：版本解析/比较、清单判定与检查状态机。
 //!
-//! 纯逻辑都在本文件；网络与 UI 由上层注入（`platform::fetch_url_bytes` /
+//! 纯逻辑都在本模块；网络与 UI 由上层注入（`platform::fetch_url_bytes` /
 //! `ui::spawn_update_check`），因此比较与状态迁移可直接单测。
+
+pub mod manifest;
+
+#[allow(unused_imports)] // 更新窗口与下载流程（后续任务）消费这些类型
+pub use manifest::{
+    evaluate, AvailableRelease, CheckOutcome, NoteItem, NoteTag, Notes, Release, Version,
+};
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -21,45 +28,12 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WATCHDOG: Duration = Duration::from_secs(15);
 /// 响应体上限。
 pub const MAX_BODY: usize = 64 * 1024;
-
-/// 归一化版本号：`major.minor.patch`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version {
-    major: u64,
-    minor: u64,
-    patch: u64,
-}
-
-impl Version {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let raw = raw.strip_prefix('v').unwrap_or(raw);
-        let mut parts = raw.split('.');
-        let major = parse_version_part(parts.next(), "major")?;
-        let minor = parse_version_part(parts.next(), "minor")?;
-        let patch = parse_version_part(parts.next(), "patch")?;
-        if parts.next().is_some() {
-            return Err(format!("版本号段数过多: {raw:?}"));
-        }
-        Ok(Self {
-            major,
-            minor,
-            patch,
-        })
-    }
-
-    pub fn display(&self) -> String {
-        format!("{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
-
-fn parse_version_part(part: Option<&str>, name: &str) -> Result<u64, String> {
-    let part = part.ok_or_else(|| format!("版本号缺少 {name}"))?;
-    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("版本号 {name} 非法: {part:?}"));
-    }
-    part.parse::<u64>()
-        .map_err(|_| format!("版本号 {name} 溢出: {part:?}"))
-}
+/// 下载包字节上限（与清单校验一致）。
+#[allow(dead_code)] // 下载流程（后续任务）消费
+pub const MAX_PACKAGE_BYTES: u64 = manifest::MAX_PACKAGE_BYTES;
+/// 下载无进度超时：连续这么久没有新字节即判超时。
+#[allow(dead_code)] // 下载流程（后续任务）消费
+pub const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 更新检查阶段（UI 唯一状态源）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,14 +43,6 @@ pub enum UpdatePhase {
     UpToDate,
     Available { version: String },
     Failed,
-}
-
-/// 一次检查的结果（工作线程 → 状态机）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CheckOutcome {
-    UpToDate,
-    Available(String),
-    Failed(String),
 }
 
 /// 检查状态机：同一时刻至多一个在途请求，15 秒无结果自动失败。
@@ -142,7 +108,7 @@ impl UpdateState {
                 self.started_at = None;
                 self.phase = match outcome {
                     CheckOutcome::UpToDate => UpdatePhase::UpToDate,
-                    CheckOutcome::Available(version) => UpdatePhase::Available { version },
+                    CheckOutcome::Available { version, .. } => UpdatePhase::Available { version },
                     CheckOutcome::Failed(detail) => {
                         log::warn!("检查更新失败: {detail}");
                         UpdatePhase::Failed
@@ -177,32 +143,6 @@ impl Default for UpdateState {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct Manifest {
-    version: String,
-}
-
-/// 判定清单与当前版本：只有清单严格更新才算 Available。
-pub fn evaluate(bytes: &[u8], current: &str) -> CheckOutcome {
-    let current = match Version::parse(current) {
-        Ok(version) => version,
-        Err(err) => return CheckOutcome::Failed(format!("当前版本非法: {err}")),
-    };
-    let manifest: Manifest = match serde_json::from_slice(bytes) {
-        Ok(manifest) => manifest,
-        Err(err) => return CheckOutcome::Failed(format!("版本清单解析失败: {err}")),
-    };
-    let latest = match Version::parse(&manifest.version) {
-        Ok(version) => version,
-        Err(err) => return CheckOutcome::Failed(format!("清单版本非法: {err}")),
-    };
-    if latest > current {
-        CheckOutcome::Available(latest.display())
-    } else {
-        CheckOutcome::UpToDate
-    }
-}
-
 /// 挂机期定时自动检查间隔。
 ///
 /// 启动检查只覆盖一次；常驻形态此后靠本间隔重查。到点时重读
@@ -214,9 +154,21 @@ pub const AUTO_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_s
 pub fn fetch_and_evaluate() -> CheckOutcome {
     let url = manifest_url();
     log::info!("检查更新: {url}");
+    let expected_host = host_of(&url).unwrap_or_default();
     match crate::platform::fetch_url_bytes(&url, REQUEST_TIMEOUT, MAX_BODY) {
-        Ok(bytes) => evaluate(&bytes, CURRENT_VERSION),
+        Ok(bytes) => evaluate(&bytes, CURRENT_VERSION, "0.0.0", &expected_host),
         Err(err) => CheckOutcome::Failed(err),
+    }
+}
+
+/// 取 URL 主机名（小写；非 https 或缺失 → None）。
+pub fn host_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split('/').next()?.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
     }
 }
 
@@ -320,72 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_orders_versions() {
-        assert_eq!(Version::parse("2.4.0").unwrap().display(), "2.4.0");
-        assert_eq!(Version::parse("v2.4.0").unwrap().display(), "2.4.0");
-        assert_eq!(Version::parse("02.004.0").unwrap().display(), "2.4.0");
-        assert!(Version::parse("2.3.0").unwrap() < Version::parse("2.4.0").unwrap());
-        assert!(Version::parse("9.9.9").unwrap() < Version::parse("10.0.0").unwrap());
-        assert!(Version::parse("18446744073709551615.0.0").is_ok());
-        for bad in [
-            "",
-            "2.4",
-            "2.4.0.1",
-            "2.4.x",
-            "2.4.0-beta.1",
-            "v",
-            "1..2",
-            "18446744073709551616.0.0",
-        ] {
-            assert!(Version::parse(bad).is_err(), "{bad:?} 应被拒绝");
-        }
-    }
-
-    #[test]
     fn current_version_is_parseable() {
         assert!(Version::parse(CURRENT_VERSION).is_ok());
-    }
-
-    #[test]
-    fn evaluate_compares_manifest_with_current() {
-        let current = "2.3.0";
-        assert_eq!(
-            evaluate(br#"{"version":"2.4.0"}"#, current),
-            CheckOutcome::Available("2.4.0".into())
-        );
-        // 未知字段忽略；v 前缀与前导零归一化后再比较。
-        assert_eq!(
-            evaluate(br#"{"version":"v02.004.0","extra":1}"#, current),
-            CheckOutcome::Available("2.4.0".into())
-        );
-        assert_eq!(
-            evaluate(br#"{"version":"2.3.0"}"#, current),
-            CheckOutcome::UpToDate
-        );
-        assert_eq!(
-            evaluate(br#"{"version":"2.2.9"}"#, current),
-            CheckOutcome::UpToDate
-        );
-        assert!(matches!(
-            evaluate(br#"{"version":"3"}"#, current),
-            CheckOutcome::Failed(_)
-        ));
-        assert!(matches!(
-            evaluate(br#"{"version":2.4}"#, current),
-            CheckOutcome::Failed(_)
-        ));
-        assert!(matches!(
-            evaluate(b"not json", current),
-            CheckOutcome::Failed(_)
-        ));
-        assert!(matches!(
-            evaluate(br#"{"version":"2.4.0-beta.1"}"#, current),
-            CheckOutcome::Failed(_)
-        ));
-        assert!(matches!(
-            evaluate(br#"{"version":"2.4.0"}"#, "bad-current"),
-            CheckOutcome::Failed(_)
-        ));
     }
 
     #[test]
@@ -398,7 +286,11 @@ mod tests {
         assert!(state.begin_at(t0).is_none(), "检查中不得并发");
         assert_eq!(state.phase(), &UpdatePhase::Checking);
 
-        tx.send(CheckOutcome::Available("2.4.0".into())).unwrap();
+        tx.send(CheckOutcome::Available {
+            version: "2.4.0".into(),
+            release: None,
+        })
+        .unwrap();
         assert!(state.tick_at(t0 + Duration::from_millis(1)));
         assert_eq!(
             state.phase(),
@@ -420,11 +312,18 @@ mod tests {
 
         assert!(!state.tick_at(t0 + Duration::from_secs(14)));
         // 结果在看门狗到点前已入队：tick 必须优先判超时并丢弃它。
-        tx.send(CheckOutcome::Available("9.9.9".into())).unwrap();
+        tx.send(CheckOutcome::Available {
+            version: "9.9.9".into(),
+            release: None,
+        })
+        .unwrap();
         assert!(state.tick_at(t0 + WATCHDOG));
         assert_eq!(state.phase(), &UpdatePhase::Failed);
 
-        let _ = tx.send(CheckOutcome::Available("9.9.9".into()));
+        let _ = tx.send(CheckOutcome::Available {
+            version: "9.9.9".into(),
+            release: None,
+        });
         assert!(
             !state.tick_at(t0 + Duration::from_secs(16)),
             "超时后忽略迟到结果"
