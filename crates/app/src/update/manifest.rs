@@ -182,7 +182,7 @@ fn parse_notes(raw: Option<RawNotes>) -> Notes {
     }
 }
 
-fn url_host(url: &str) -> Option<String> {
+pub fn url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let host = rest.split('/').next()?.split(':').next()?;
     if host.is_empty() {
@@ -226,11 +226,13 @@ pub fn evaluate(
         Ok(v) => v,
         Err(err) => return CheckOutcome::Failed(format!("当前版本非法: {err}")),
     };
-    let os_v = Version::parse(os_version).unwrap_or(Version {
-        major: 0,
-        minor: 0,
-        patch: 0,
-    });
+    let os_v = match Version::parse(os_version) {
+        Ok(v) => v,
+        Err(err) => {
+            log::warn!("系统版本非法({os_version}): {err}");
+            return CheckOutcome::Failed(format!("系统版本非法: {err}"));
+        }
+    };
     let raw: RawManifest = match serde_json::from_slice(bytes) {
         Ok(m) => m,
         Err(err) => return CheckOutcome::Failed(format!("版本清单解析失败: {err}")),
@@ -254,7 +256,8 @@ pub fn evaluate(
     }
     let mut releases = Vec::with_capacity(raw_releases.len());
     let mut prev: Option<Version> = None;
-    for r in raw_releases {
+    let mut target_min_macos: Option<Version> = None;
+    for (idx, r) in raw_releases.into_iter().enumerate() {
         let v = match Version::parse(&r.version) {
             Ok(v) => v,
             Err(err) => return CheckOutcome::Failed(format!("release 版本非法: {err}")),
@@ -275,13 +278,20 @@ pub fn evaluate(
             Some(h) if h == expected_host.to_ascii_lowercase() => {}
             _ => return CheckOutcome::Failed(format!("release {} url 非法: {}", r.version, r.url)),
         }
-        if let Some(min) = &r.min_macos {
-            if parse_min_macos(min).is_err() {
-                return CheckOutcome::Failed(format!(
-                    "release {} min_macos 非法: {min}",
-                    r.version
-                ));
-            }
+        let min_v = match &r.min_macos {
+            Some(min) => match parse_min_macos(min) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return CheckOutcome::Failed(format!(
+                        "release {} min_macos 非法: {min}",
+                        r.version
+                    ));
+                }
+            },
+            None => None,
+        };
+        if idx == 0 {
+            target_min_macos = min_v;
         }
         releases.push(Release {
             version: v.display(),
@@ -300,11 +310,9 @@ pub fn evaluate(
         return CheckOutcome::UpToDate;
     }
     let target = releases[0].clone();
-    if let Some(min) = &target.min_macos {
-        if let Ok(min_v) = parse_min_macos(min) {
-            if min_v > os_v {
-                return CheckOutcome::UpToDate;
-            }
+    if let Some(min_v) = target_min_macos {
+        if min_v > os_v {
+            return CheckOutcome::UpToDate;
         }
     }
     let newer: Vec<Release> = releases
@@ -363,7 +371,16 @@ mod tests {
         assert!(Version::parse("2.3.0").unwrap() < Version::parse("2.4.0").unwrap());
         assert!(Version::parse("9.9.9").unwrap() < Version::parse("10.0.0").unwrap());
         assert!(Version::parse("18446744073709551615.0.0").is_ok());
-        for bad in ["", "2.4", "2.4.0.1", "2.4.x", "2.4.0-beta.1", "v", "1..2"] {
+        for bad in [
+            "",
+            "2.4",
+            "2.4.0.1",
+            "2.4.x",
+            "2.4.0-beta.1",
+            "v",
+            "1..2",
+            "18446744073709551616.0.0",
+        ] {
             assert!(Version::parse(bad).is_err(), "{bad:?} 应被拒绝");
         }
     }
@@ -482,6 +499,89 @@ mod tests {
             .collect();
         assert!(matches!(
             evaluate(&manifest("2.9.5", &six), "2.8.3", "14.0.0", HOST),
+            CheckOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_os_version_fails() {
+        let bytes = manifest("2.9.0", &[release_json("2.9.0", "")]);
+        assert!(matches!(
+            evaluate(&bytes, "2.8.3", "bogus", HOST),
+            CheckOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn evaluate_rejects_bad_current_json_and_non_semver() {
+        let bytes = manifest("2.9.0", &[release_json("2.9.0", "")]);
+        assert!(matches!(
+            evaluate(&bytes, "bad-current", "14.0.0", HOST),
+            CheckOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            evaluate(b"not json", "2.8.3", "14.0.0", HOST),
+            CheckOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            evaluate(br#"{"version":2.4}"#, "2.8.3", "14.0.0", HOST),
+            CheckOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            evaluate(br#"{"version":"2.4.0-beta.1"}"#, "2.8.3", "14.0.0", HOST),
+            CheckOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            evaluate(
+                br#"{"version":"2.9.0","releases":[{"version":"2.9.0","url":"https://maceverything.modouai.dev/downloads/a.zip"}]}"#,
+                "2.8.3",
+                "14.0.0",
+                HOST
+            ),
+            CheckOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn uppercase_sha_is_lowercased_and_five_releases_accepted() {
+        let upper = release_json("2.9.4", "").replace(&sha(), &"A".repeat(64));
+        let bytes = manifest("2.9.4", &[upper]);
+        let r = available(&bytes);
+        assert_eq!(r.target.sha256, sha());
+        let five: Vec<String> = ["2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0"]
+            .iter()
+            .map(|v| release_json(v, ""))
+            .collect();
+        let r = available(&manifest("2.9.4", &five));
+        assert_eq!(r.target.version, "2.9.4");
+        assert_eq!(r.newer.len(), 5);
+    }
+
+    #[test]
+    fn notes_blank_text_filtered_and_en_only_for_lang() {
+        let notes = parse_notes(Some(RawNotes {
+            zh: vec![RawNoteItem {
+                tag: "new".into(),
+                text: "  ".into(),
+            }],
+            en: vec![],
+        }));
+        assert!(notes.zh.is_empty(), "空白说明应被过滤");
+        let notes = Notes {
+            zh: vec![],
+            en: vec![NoteItem {
+                tag: NoteTag::Fix,
+                text: "Fix".into(),
+            }],
+        };
+        assert_eq!(notes.for_lang(true), &notes.en);
+    }
+
+    #[test]
+    fn invalid_min_macos_is_rejected() {
+        let bytes = manifest("2.9.0", &[release_json("2.9.0", r#","min_macos":"13""#)]);
+        assert!(matches!(
+            evaluate(&bytes, "2.8.3", "14.0.0", HOST),
             CheckOutcome::Failed(_)
         ));
     }

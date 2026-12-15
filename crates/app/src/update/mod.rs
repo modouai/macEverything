@@ -1,7 +1,8 @@
-//! 发现新版本：版本解析/比较、清单判定与检查状态机。
+//! 发现新版本：检查状态机、网络/UI 桥接与清单 v2 入口。
 //!
-//! 纯逻辑都在本模块；网络与 UI 由上层注入（`platform::fetch_url_bytes` /
-//! `ui::spawn_update_check`），因此比较与状态迁移可直接单测。
+//! 清单解析/校验/判定纯逻辑在 [`manifest`]；检查状态机与平台交互逻辑
+//! （网络抓取由 `platform::fetch_url_bytes` 注入，UI 由 `ui::spawn_update_check` 驱动）
+//! 暂驻本模块，因此可直接单测。
 
 pub mod manifest;
 
@@ -163,13 +164,7 @@ pub fn fetch_and_evaluate() -> CheckOutcome {
 
 /// 取 URL 主机名（小写；非 https 或缺失 → None）。
 pub fn host_of(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    let host = rest.split('/').next()?.split(':').next()?;
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
-    }
+    manifest::url_host(url)
 }
 
 /// 清单地址（开发覆盖：`MACEEVERYTHING_UPDATE_URL`）。
