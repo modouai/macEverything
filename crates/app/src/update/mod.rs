@@ -4,6 +4,7 @@
 //! （网络抓取由 `platform::fetch_url_bytes` 注入，UI 由 `ui::spawn_update_check` 驱动）
 //! 暂驻本模块，因此可直接单测。
 
+pub mod install;
 pub mod manifest;
 
 #[allow(unused_imports)] // 更新窗口与下载流程（后续任务）消费这些类型

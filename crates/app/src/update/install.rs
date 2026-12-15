@@ -1,0 +1,446 @@
+//! 安装资格判定、暂存路径与 helper 计划（纯逻辑；文件系统经 trait 注入可单测）。
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// 无法应用内安装的原因（文案由 `update::install_block_text` 映射）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub enum InstallBlock {
+    NoBundle,
+    Translocated,
+    RemovableVolume,
+    ReadOnlyVolume,
+    NotWritable,
+    AdHocSigned,
+    NoAtomicSwap,
+    NotEnoughSpace,
+}
+
+/// 资格判定所需的文件系统查询（生产 = `SystemFs`，测试 = 内存假实现）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub trait InstallFs {
+    /// 目录是否可写（`access(W_OK)`）。
+    fn dir_writable(&self, dir: &Path) -> bool;
+    /// 所在卷是否只读（`statvfs` 的 `MNT_RDONLY`）。
+    fn volume_read_only(&self, path: &Path) -> bool;
+    /// 所在卷是否支持 `RENAME_SWAP`（APFS / HFS）。
+    fn volume_supports_swap(&self, path: &Path) -> bool;
+    /// 所在卷可用字节数。
+    fn free_bytes(&self, path: &Path) -> Option<u64>;
+}
+
+/// 从可执行文件路径推导 `.app` 包路径（`Foo.app/Contents/MacOS/<exe>` → `Foo.app`）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.extension()? != "app" {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+/// 路径是否在 App Translocation 下（`/AppTranslocation/...`）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn path_is_translocated(bundle: &Path) -> bool {
+    bundle
+        .components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+/// 路径是否在 `/Volumes` 下（DMG / 外置卷）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn path_under_volumes(bundle: &Path) -> bool {
+    bundle.starts_with("/Volumes")
+}
+
+/// 安装资格判定。`signed_ok` = 本进程是 Developer ID 签名（非 ad-hoc）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn evaluate<F: InstallFs>(
+    fs: &F,
+    bundle: &Path,
+    signed_ok: bool,
+    package_size: u64,
+) -> Result<(), InstallBlock> {
+    if path_is_translocated(bundle) {
+        return Err(InstallBlock::Translocated);
+    }
+    if path_under_volumes(bundle) {
+        return Err(InstallBlock::RemovableVolume);
+    }
+    let Some(dir) = bundle.parent() else {
+        return Err(InstallBlock::NoBundle);
+    };
+    if fs.volume_read_only(dir) {
+        return Err(InstallBlock::ReadOnlyVolume);
+    }
+    if !fs.dir_writable(dir) {
+        return Err(InstallBlock::NotWritable);
+    }
+    if !signed_ok {
+        return Err(InstallBlock::AdHocSigned);
+    }
+    if !fs.volume_supports_swap(dir) {
+        return Err(InstallBlock::NoAtomicSwap);
+    }
+    match fs.free_bytes(dir) {
+        Some(free) if free >= package_size.saturating_mul(3) => Ok(()),
+        _ => Err(InstallBlock::NotEnoughSpace),
+    }
+}
+
+/// 安装目录内的暂存新包名（同卷 rename，原子）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn incoming_path(target_bundle: &Path, pid: u32) -> Option<PathBuf> {
+    let dir = target_bundle.parent()?;
+    Some(dir.join(format!(".macEverything-incoming-{pid}.app")))
+}
+
+/// 安装目录里是否遗留了上次的 incoming。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn is_incoming_leftover(name: &str) -> bool {
+    name.starts_with(".macEverything-incoming-") && name.ends_with(".app")
+}
+
+/// 更新缓存根目录（`~/Library/Caches/macEverything/updates`）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn updates_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Caches")
+        .join("macEverything")
+        .join("updates")
+}
+
+/// 某版本的暂存目录与 zip 路径。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn staging_paths(updates_dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+    let dir = updates_dir.join(version);
+    let zip = dir.join(format!("macEverything-{version}.zip"));
+    (dir, zip)
+}
+
+/// helper 脚本（常量，单测钉住）。`$1` pid / `$2` incoming / `$3` target / `$4` log。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub const HELPER_SCRIPT: &str = "#!/bin/sh\nset -u\nlog=\"$4\"\ni=0\nwhile kill -0 \"$1\" 2>/dev/null; do\n  i=$((i + 1))\n  if [ \"$i\" -gt 600 ]; then echo \"timeout: app still running\" >>\"$log\"; exit 1; fi\n  sleep 0.1\ndone\nopen -g \"$3\" >>\"$log\" 2>&1 || echo \"open failed: $?\" >>\"$log\"\nrm -rf \"$2\" >>\"$log\" 2>&1\n";
+
+/// `/bin/sh` 的完整 argv：`-c <脚本> mce-update-helper <pid> <incoming> <target> <log>`。
+/// 路径只经位置参数传入，不拼进脚本文本。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub fn helper_argv(
+    pid: u32,
+    incoming: &Path,
+    target: &Path,
+    log: &Path,
+) -> Result<Vec<OsString>, String> {
+    let to_arg = |p: &Path, what: &str| -> Result<OsString, String> {
+        let s = p.to_str().ok_or_else(|| format!("{what} 路径非 UTF-8"))?;
+        if s.contains('\0') {
+            return Err(format!("{what} 路径含 NUL"));
+        }
+        Ok(OsString::from(s))
+    };
+    Ok(vec![
+        OsString::from("-c"),
+        OsString::from(HELPER_SCRIPT),
+        OsString::from("mce-update-helper"),
+        OsString::from(pid.to_string()),
+        to_arg(incoming, "incoming")?,
+        to_arg(target, "target")?,
+        to_arg(log, "log")?,
+    ])
+}
+
+/// 真实文件系统实现（std + libc）。
+#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+pub struct SystemFs;
+
+impl InstallFs for SystemFs {
+    fn dir_writable(&self, dir: &Path) -> bool {
+        let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: c 是 NUL 结尾有效路径；access(2) 只读。
+        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    }
+
+    fn volume_read_only(&self, path: &Path) -> bool {
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return true;
+        };
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: statvfs(3) 只读传入路径并写结构体。
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return true;
+        }
+        // MNT_RDONLY 在 macOS 上位于 f_flag 低位。
+        (s.f_flag as u64 & libc::MNT_RDONLY as u64) != 0
+    }
+
+    fn volume_supports_swap(&self, path: &Path) -> bool {
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: statfs(2) 只读传入路径并写结构体。
+        if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
+            return false;
+        }
+        // SAFETY: f_fstypename 为 NUL 结尾的定长数组，由内核填充。
+        let name = unsafe {
+            std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr())
+                .to_str()
+                .unwrap_or("")
+        };
+        matches!(name, "apfs" | "hfs")
+    }
+
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: 同 volume_read_only。
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return None;
+        }
+        Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeFs {
+        writable: bool,
+        read_only: bool,
+        swap: bool,
+        free: Option<u64>,
+    }
+
+    impl Default for FakeFs {
+        fn default() -> Self {
+            Self {
+                writable: true,
+                read_only: false,
+                swap: true,
+                free: Some(1_000_000_000),
+            }
+        }
+    }
+
+    impl InstallFs for FakeFs {
+        fn dir_writable(&self, _: &Path) -> bool {
+            self.writable
+        }
+        fn volume_read_only(&self, _: &Path) -> bool {
+            self.read_only
+        }
+        fn volume_supports_swap(&self, _: &Path) -> bool {
+            self.swap
+        }
+        fn free_bytes(&self, _: &Path) -> Option<u64> {
+            self.free
+        }
+    }
+
+    fn evaluate_with(
+        fs: &FakeFs,
+        bundle: &str,
+        signed: bool,
+        size: u64,
+    ) -> Result<(), InstallBlock> {
+        evaluate(fs, Path::new(bundle), signed, size)
+    }
+
+    #[test]
+    fn eligible_application_bundle_passes() {
+        let fs = FakeFs::default();
+        assert_eq!(
+            evaluate_with(&fs, "/Applications/macEverything.app", true, 1000),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn eligibility_matrix_reports_specific_blocks() {
+        let fs = FakeFs::default();
+        let good = "/Applications/macEverything.app";
+        assert_eq!(
+            evaluate_with(
+                &fs,
+                "/private/var/folders/x/AppTranslocation/ABC/macEverything.app",
+                true,
+                1000
+            ),
+            Err(InstallBlock::Translocated)
+        );
+        assert_eq!(
+            evaluate_with(&fs, "/Volumes/macEverything/macEverything.app", true, 1000),
+            Err(InstallBlock::RemovableVolume)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    read_only: true,
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Err(InstallBlock::ReadOnlyVolume)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    writable: false,
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Err(InstallBlock::NotWritable)
+        );
+        assert_eq!(
+            evaluate_with(&fs, good, false, 1000),
+            Err(InstallBlock::AdHocSigned)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    swap: false,
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Err(InstallBlock::NoAtomicSwap)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    free: Some(2999),
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Err(InstallBlock::NotEnoughSpace)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    free: None,
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Err(InstallBlock::NotEnoughSpace)
+        );
+        assert_eq!(
+            evaluate_with(
+                &FakeFs {
+                    free: Some(3000),
+                    ..FakeFs::default()
+                },
+                good,
+                true,
+                1000
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_with(&fs, "relative/macEverything.app", true, 1000),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_with(&fs, "/", true, 1000),
+            Err(InstallBlock::NoBundle)
+        );
+    }
+
+    #[test]
+    fn bundle_from_exe_extracts_app_path() {
+        assert_eq!(
+            bundle_from_exe(Path::new(
+                "/Applications/macEverything.app/Contents/MacOS/macEverything-app"
+            )),
+            Some(PathBuf::from("/Applications/macEverything.app"))
+        );
+        assert_eq!(
+            bundle_from_exe(Path::new("/Users/x/target/debug/macEverything-app")),
+            None
+        );
+        assert_eq!(
+            bundle_from_exe(Path::new("/Applications/Foo.app/Contents/Resources/x")),
+            None
+        );
+    }
+
+    #[test]
+    fn incoming_name_and_leftover_predicate() {
+        let p = incoming_path(Path::new("/Applications/macEverything.app"), 4321).unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/Applications/.macEverything-incoming-4321.app")
+        );
+        assert!(is_incoming_leftover(".macEverything-incoming-4321.app"));
+        assert!(!is_incoming_leftover("macEverything.app"));
+        assert!(!is_incoming_leftover(
+            ".macEverything-incoming-4321.app.bak"
+        ));
+    }
+
+    #[test]
+    fn staging_paths_live_under_updates_dir() {
+        let root = updates_dir(Path::new("/Users/u"));
+        assert_eq!(
+            root,
+            PathBuf::from("/Users/u/Library/Caches/macEverything/updates")
+        );
+        let (dir, zip) = staging_paths(&root, "2.9.0");
+        assert_eq!(dir, root.join("2.9.0"));
+        assert_eq!(zip, root.join("2.9.0").join("macEverything-2.9.0.zip"));
+    }
+
+    #[test]
+    fn helper_argv_passes_paths_as_positional_args() {
+        let argv = helper_argv(
+            123,
+            Path::new("/Applications/.macEverything-incoming-123.app"),
+            Path::new("/Applications/macEverything.app"),
+            Path::new("/Users/u/Library/Caches/macEverything/updates/install.log"),
+        )
+        .unwrap();
+        let strs: Vec<String> = argv
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(strs[0], "-c");
+        assert_eq!(strs[1], HELPER_SCRIPT);
+        assert_eq!(strs[2], "mce-update-helper");
+        assert_eq!(strs[3], "123");
+        assert_eq!(strs[4], "/Applications/.macEverything-incoming-123.app");
+        assert_eq!(strs[5], "/Applications/macEverything.app");
+        assert!(strs[6].ends_with("install.log"));
+        assert!(
+            HELPER_SCRIPT.contains("kill -0 \"$1\""),
+            "脚本按位置参数等 pid"
+        );
+        assert!(HELPER_SCRIPT.contains("open -g \"$3\""), "launch target");
+        assert!(HELPER_SCRIPT.contains("rm -rf \"$2\""), "remove old bundle");
+        assert!(helper_argv(1, Path::new("a\0b"), Path::new("/x"), Path::new("/y")).is_err());
+    }
+}
