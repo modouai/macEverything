@@ -21,6 +21,8 @@ pub mod ax_ffi;
 pub mod cg_events;
 #[cfg(target_os = "macos")]
 pub mod dialog_navigator;
+/// 访达 ⌘X 剪切的跨平台纯逻辑（单测与 UI 接线层共用）。
+pub mod finder_cut;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(target_os = "macos")]
