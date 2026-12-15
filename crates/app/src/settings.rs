@@ -2,7 +2,7 @@
 //!
 //! 界面偏好（字号、语言、启动时自动检查更新、保存面板目录助手）与两个全局
 //! 快捷键入此文件；`check_updates` 与 `save_panel_assist` 默认开启，缺字段按
-//! true 读取（前向兼容）。开机自启的真源是 SMAppService，排除目录的真源是
+//! true 读取（前向兼容）。`skipped_version` 缺省为 `None`。开机自启的真源是 SMAppService，排除目录的真源是
 //! 引擎配置，均不写入本文件（design §三）。
 //!
 //! 读取：文件缺失 → 默认值；损坏/读取失败 → 默认值 + `log::warn`，且**不改写**
@@ -63,6 +63,9 @@ pub struct SettingsFile {
     /// 无旧用户，缺字段直接按关闭处理。
     #[serde(default)]
     pub save_panel_assist: bool,
+    /// 用户跳过的版本（提示条对该版本不再出现；出更新版本重新提示）。
+    #[serde(default)]
+    pub skipped_version: Option<String>,
 }
 
 /// serde 缺字段默认值：自动检查更新默认开启。
@@ -79,6 +82,7 @@ impl Default for SettingsFile {
             window_hotkey: None,
             check_updates: true,
             save_panel_assist: false,
+            skipped_version: None,
         }
     }
 }
@@ -159,6 +163,7 @@ mod tests {
             )),
             check_updates: true,
             save_panel_assist: false,
+            skipped_version: None,
         };
         save(dir.path(), &custom).unwrap();
         assert_eq!(load(dir.path()), custom);
@@ -199,6 +204,7 @@ mod tests {
             window_hotkey: Some("Alt+Shift+F".parse().unwrap()),
             check_updates: true,
             save_panel_assist: false,
+            skipped_version: None,
         };
         let text = toml::to_string(&f).unwrap();
         assert!(text.contains("palette_hotkey = \"alt+Space\""), "{text}");
@@ -337,5 +343,26 @@ mod tests {
         let loaded = load(dir.path());
         assert!(loaded.save_panel_assist, "显式 true 保持");
         assert_eq!(loaded, f, "显式 true 完整往返");
+    }
+
+    #[test]
+    fn skipped_version_defaults_none_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(SettingsFile::default().skipped_version, None);
+        assert_eq!(load(dir.path()).skipped_version, None, "无文件 = 未跳过");
+        let raw = "font_size = \"standard\"\n";
+        let f = path(dir.path());
+        std::fs::write(&f, raw).unwrap();
+        assert_eq!(load(dir.path()).skipped_version, None, "缺字段必须为 None");
+
+        let file = SettingsFile {
+            skipped_version: Some("2.9.0".into()),
+            ..SettingsFile::default()
+        };
+        save(dir.path(), &file).unwrap();
+        assert_eq!(load(dir.path()).skipped_version.as_deref(), Some("2.9.0"));
+
+        std::fs::write(&f, "not toml = [").unwrap();
+        assert_eq!(load(dir.path()).skipped_version, None, "损坏文件回落默认");
     }
 }
