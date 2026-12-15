@@ -5,6 +5,8 @@
 macro_rules! catalog {
     ($( $field:ident : $zh:literal / $en:literal ),* $(,)?) => {
         #[derive(Debug, Clone, Copy)]
+        // 文案目录条目可能先于消费方加入，完整性由单测保证
+        #[allow(dead_code)]
         pub struct Strings {
             $( pub $field: &'static str, )*
         }
@@ -100,6 +102,16 @@ catalog! {
     panel_assist_enable_cancel: "取消" / "Cancel",
     panel_assist_enable_confirm: "启用" / "Enable",
     tray_panel_assist_auth: "保存面板助手待授权…" / "Save-Panel Assist Needs Permission…",
+    // 访达 ⌘X 剪切（设置行 + 确认模态 + 托盘待授权 + HUD 取消文案）
+    row_finder_cut: "⌘X 剪切" / "⌘X Cut",
+    row_finder_cut_desc: "在访达中用 ⌘X 剪切文件，⌘V 时移动而不是拷贝。"
+        / "Cut files in Finder with ⌘X; ⌘V then moves instead of copies.",
+    finder_cut_enable_title: "开启访达 ⌘X 剪切？" / "Enable ⌘X Cut in Finder?",
+    finder_cut_enable_message: "开启后，在访达里按 ⌘X 剪切文件，之后按 ⌘V 时移动而不是拷贝；文本框里的 ⌘X 仍是剪切文字。需要「设备控制和数据访问」权限，可在系统设置 → 隐私与安全性 → 设备控制和数据访问中随时关闭。"
+        / "Once enabled, ⌘X in Finder cuts files and ⌘V moves instead of copies. ⌘X in a text field still cuts text. Requires \"Device Control and Data Access\" permission; you can turn it off in System Settings → Privacy & Security → Device Control and Data Access.",
+    hud_cut_cancelled: "已取消剪切" / "Cut cancelled",
+    tray_finder_cut_auth: "访达剪切待授权…" / "Finder Cut Needs Permission…",
+    tray_auth_both: "2 项功能待授权…" / "2 Features Need Permission…",
     // 保存面板目录助手浮层
     overlay_hint: "输入目录名…" / "Type a directory name…",
     overlay_input_hint: "输入文字搜索，选择目录回车后自动跳转" / "Type to search; select a folder and press Return to jump",
