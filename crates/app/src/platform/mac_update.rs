@@ -683,15 +683,15 @@ mod verify_tests {
         );
     }
 
-    /// 测试二进制（ad-hoc/linker 签名）带 cdhash designated requirement，
-    /// 三个 Security 调用链应返回 Ok(requirement)。
+    /// 三个 Security 调用链（CopySelf → CopyStaticCode → CopyDesignatedRequirement）
+    /// 在测试二进制上应返回 Ok（arm64 linker 签名的 cdhash DR），或返回
+    /// Signature(-67062)（x86_64 未签名测试二进制的 errSecCSUnsigned）。
     #[test]
     fn self_designated_requirement_on_test_binary() {
         match self_designated_requirement() {
             Ok(_) => {}
-            Err(other) => {
-                panic!("ad-hoc 签名测试二进制应能读到 designated requirement，实得 {other:?}")
-            }
+            Err(VerifyError::Signature(msg)) if msg.contains("-67062") => {}
+            Err(other) => panic!("测试二进制仅应返回 Ok 或 Signature(-67062)，实得 {other:?}"),
         }
     }
 
