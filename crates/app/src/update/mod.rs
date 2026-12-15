@@ -9,13 +9,9 @@ pub mod manifest;
 pub mod state;
 pub mod worker;
 
-#[allow(unused_imports)] // 下载/安装流程（后续任务）消费这些类型
-pub use state::{ApplyError, UpdateEvent, UpdateEventKind, UpdatePhase, UpdateState, WATCHDOG};
+pub use state::{ApplyError, UpdateEvent, UpdatePhase, UpdateState};
 
-#[allow(unused_imports)] // 更新窗口与下载流程（后续任务）消费这些类型
-pub use manifest::{
-    evaluate, AvailableRelease, CheckOutcome, NoteItem, NoteTag, Notes, Release, Version,
-};
+pub use manifest::{evaluate, CheckOutcome, NoteTag, Release, Version};
 
 use std::time::Duration;
 
