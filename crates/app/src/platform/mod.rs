@@ -1035,6 +1035,8 @@ pub fn fetch_url_bytes(
 pub enum DownloadError {
     Cancelled,
     Timeout,
+    /// 长度/已收字节超过清单大小或全局上限。
+    TooLarge,
     Failed(String),
 }
 
@@ -1057,7 +1059,7 @@ pub fn download_file(
     dest: &std::path::Path,
     expected_host: &str,
     max_bytes: u64,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     on_progress: &dyn Fn(u64, u64),
     no_progress_timeout: std::time::Duration,
 ) -> Result<(), DownloadError> {
@@ -1162,14 +1164,36 @@ pub fn extract_zip(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), 
     }
 }
 
+/// 已派生的安装 helper 句柄（成功路径 disarm，失败路径 terminate）。
+pub struct InstallHelper {
+    #[cfg(target_os = "macos")]
+    inner: mac_update::InstallHelper,
+}
+
+impl InstallHelper {
+    /// 终止 helper 进程组并回收子进程。
+    pub fn terminate(self) {
+        #[cfg(target_os = "macos")]
+        self.inner.terminate();
+    }
+
+    /// 交换成功：放任 helper 在 App 退出后继续执行。
+    pub fn disarm(self) {
+        #[cfg(target_os = "macos")]
+        self.inner.disarm();
+    }
+}
+
 /// 派生安装 helper（位置参数见 `update::install::helper_argv`）。
 pub fn spawn_install_helper(
     argv: &[std::ffi::OsString],
     log: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<InstallHelper, String> {
     #[cfg(target_os = "macos")]
     {
-        mac_update::spawn_install_helper(argv, log)
+        Ok(InstallHelper {
+            inner: mac_update::spawn_install_helper(argv, log)?,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {

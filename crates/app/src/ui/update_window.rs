@@ -160,7 +160,8 @@ fn draw_notes_content(
                 egui::CornerRadius::ZERO,
                 pal.divider,
             );
-            ui.add_space(NOTES_GROUP_GAP);
+            // 分隔线占 1px；与测量口径 10 + 1 + 10 一致（线画在光标处不自动推进）。
+            ui.add_space(1.0 + NOTES_GROUP_GAP);
         }
         ui.horizontal(|ui| {
             ui.label(
@@ -512,13 +513,14 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     );
 
     // 快照（锁内复制，绘制与动作落地都在锁外）。
-    let (phase, release, eligibility, open) = {
+    let (phase, release, eligibility, open, job_active) = {
         let s = lock_shared(shared);
         (
             s.update.phase().clone(),
             s.update.release().cloned(),
             s.update.eligibility().cloned(),
             s.update.window_open(),
+            s.update.job_active(),
         )
     };
     if !open {
@@ -946,6 +948,8 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                 let skip_label = i18n::s().update_btn_skip;
                 let later_label = i18n::s().update_btn_later;
                 let install_label = i18n::s().update_btn_install;
+                // 取消后旧 worker 尚在收尾（job_active）时禁用按钮，避免点击被
+                // begin_download 的 job 守卫静默忽略。
                 draw_buttons(
                     ui,
                     actions_y,
@@ -964,7 +968,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                         ),
                         (later_label, BtnStyle::Soft, false, WindowAction::Later),
                     ],
-                    true,
+                    !job_active,
                 );
             }
         }
@@ -991,6 +995,7 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Window
             lock_shared(shared).update.cancel_download();
             ctx.request_repaint_of(viewport_id());
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint_of(crate::ui::settings::viewport_id());
         }
         WindowAction::Later => hide_window(shared, ctx),
         WindowAction::Skip(version) => {
@@ -1020,6 +1025,7 @@ fn finish_hide(ctx: &egui::Context) {
         platform::set_dock_icon(false);
     }
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(crate::ui::settings::viewport_id());
 }
 
 /// 隐藏更新窗口（与设置窗 hide 同法）：置隐藏态后走公共收尾。
@@ -1048,15 +1054,16 @@ mod tests {
         let ctx = egui::Context::default();
         crate::ui::install_ui_fonts(&ctx, true);
         use crate::update::manifest::{NoteItem, NoteTag, Notes};
-        let newer = vec![update::Release {
-            version: "2.9.0".into(),
-            date: "2026-12-15".into(),
-            size: 1,
-            sha256: String::new(),
-            url: String::new(),
-            min_macos: None,
-            notes: Notes {
-                zh: vec![
+        let newer = vec![
+            update::Release {
+                version: "2.9.0".into(),
+                date: "2026-12-15".into(),
+                size: 1,
+                sha256: String::new(),
+                url: String::new(),
+                min_macos: None,
+                notes: Notes {
+                    zh: vec![
                     NoteItem {
                         tag: NoteTag::New,
                         text:
@@ -1068,9 +1075,25 @@ mod tests {
                         text: "优化磁盘读写性能。".into(),
                     },
                 ],
-                en: vec![],
+                    en: vec![],
+                },
             },
-        }];
+            update::Release {
+                version: "2.8.4".into(),
+                date: "2026-12-10".into(),
+                size: 1,
+                sha256: String::new(),
+                url: String::new(),
+                min_macos: None,
+                notes: Notes {
+                    zh: vec![NoteItem {
+                        tag: NoteTag::Fix,
+                        text: "修复高倍率字号下关于页版本行截断。".into(),
+                    }],
+                    en: vec![],
+                },
+            },
+        ];
         let inner_w = (UPDATE_W - PAD_X * 2.0) - NOTES_PAD_X * 2.0;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

@@ -91,6 +91,8 @@ pub struct UpdateState {
     release: Option<AvailableRelease>,
     skipped_version: Option<String>,
     window_open: bool,
+    /// 更新窗口是否已做过首次居中（之后重开只置前，保留用户拖动位置）。
+    positioned_once: bool,
     eligibility: Option<Result<(), InstallBlock>>,
     job: Option<Job>,
     next_job_id: u64,
@@ -106,6 +108,7 @@ impl UpdateState {
             release: None,
             skipped_version,
             window_open: false,
+            positioned_once: false,
             eligibility: None,
             job: None,
             next_job_id: 1,
@@ -125,7 +128,6 @@ impl UpdateState {
         self.window_open
     }
 
-    #[allow(dead_code)] // 仅单测断言用（生产路径直接读写字段）
     pub fn skipped_version(&self) -> Option<&str> {
         self.skipped_version.as_deref()
     }
@@ -210,9 +212,14 @@ impl UpdateState {
                                 self.phase = UpdatePhase::UpToDate;
                             }
                             CheckOutcome::Available { version, release } => {
-                                let same = self.release.as_ref().map(|r| r.target.version.as_str())
-                                    == Some(version.as_str());
-                                if !same || release.is_none() {
+                                let same = match (&self.release, &release) {
+                                    (Some(old), Some(new)) => {
+                                        old.target.version == new.target.version
+                                            && old.target.size == new.target.size
+                                    }
+                                    _ => false,
+                                };
+                                if !same {
                                     self.eligibility = None;
                                 }
                                 self.release = release;
@@ -376,8 +383,39 @@ impl UpdateState {
 
     // —— 更新窗口 ——
 
+    #[cfg(test)]
     pub fn open_window(&mut self) {
         self.window_open = true;
+    }
+
+    /// 标记打开并返回是否应做首次居中：进程内首次打开 true（记账），之后重开
+    /// 只置前，保留用户拖动位置（与设置窗 `request_open` 同模式）。
+    pub fn request_open(&mut self) -> bool {
+        let was_open = self.window_open;
+        self.window_open = true;
+        let first_open = !was_open && !self.positioned_once;
+        if first_open {
+            self.positioned_once = true;
+        }
+        first_open
+    }
+
+    /// 是否有安装工作线程仍在收尾（取消后到终态事件前 UI 应禁用重试/安装）。
+    pub fn job_active(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// 安装线程启动失败：回到可重试的失败态（不保留已死的 job）。
+    pub fn install_thread_spawn_failed(&mut self, detail: &str) {
+        log::warn!("更新安装线程启动失败: {detail}");
+        if matches!(self.phase, UpdatePhase::Downloading { .. }) {
+            let version = self.current_version().unwrap_or_default();
+            self.phase = UpdatePhase::DownloadFailed {
+                version,
+                reason: ApplyError::Interrupted,
+            };
+        }
+        self.job = None;
     }
 
     /// 隐藏窗口（「稍后提醒」/外部动作）。
@@ -1088,5 +1126,69 @@ mod tests {
         assert_eq!(state.skipped_version(), None);
         state.set_skipped_version(Some("2.9.0".into()));
         assert_eq!(state.skipped_version(), Some("2.9.0"));
+    }
+
+    #[test]
+    fn request_open_centers_only_on_first_open_in_process() {
+        let mut state = UpdateState::new(None);
+        assert!(state.request_open(), "首次打开应居中");
+        assert!(state.window_open());
+        assert!(!state.request_open(), "已打开时再次入口不重新居中");
+        state.hide_window();
+        assert!(
+            !state.request_open(),
+            "关闭后重开沿用用户拖动位置，不重新居中"
+        );
+        assert!(state.window_open());
+    }
+
+    #[test]
+    fn install_thread_spawn_failed_returns_retryable_failure() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let _job = state.begin_download().unwrap();
+        assert!(state.job_active());
+        state.install_thread_spawn_failed("spawn error");
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::DownloadFailed {
+                version: "2.9.0".into(),
+                reason: ApplyError::Interrupted
+            }
+        );
+        assert!(!state.job_active(), "失败后应释放死 job 允许重试");
+        assert!(state.begin_download().is_some());
+    }
+
+    #[test]
+    fn eligibility_cache_invalidated_when_same_version_size_changes() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.set_eligibility(Ok(()));
+        let tx = state.begin_at(Instant::now()).unwrap();
+        let mut same = release("2.9.0");
+        tx.send(CheckOutcome::Available {
+            version: "2.9.0".into(),
+            release: Some(same.clone()),
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.eligibility().is_some(), "同版本同大小保留资格缓存");
+
+        let tx = state.begin_at(Instant::now()).unwrap();
+        same.target.size = 2000;
+        tx.send(CheckOutcome::Available {
+            version: "2.9.0".into(),
+            release: Some(same),
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(
+            state.eligibility().is_none(),
+            "同版本但安装包大小变化须重新判定资格"
+        );
     }
 }

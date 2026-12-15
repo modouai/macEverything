@@ -83,7 +83,11 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 submit_and_require_accepted() {
   local file="$1"
   local out
-  out="$(xcrun notarytool submit "$file" "${NOTARY_ARGS[@]}" --wait 2>&1)"
+  if ! out="$(xcrun notarytool submit "$file" "${NOTARY_ARGS[@]}" --wait 2>&1)"; then
+    printf '%s\n' "$out"
+    echo "错误:notarytool 调用失败: $file" >&2
+    exit 1
+  fi
   printf '%s\n' "$out"
   if ! printf '%s\n' "$out" | grep -q "status: Accepted"; then
     echo "错误:公证未通过: $file" >&2
@@ -95,19 +99,20 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=4 "$APP"
 
-# 2b) 公证 staple 完成后重打分发 ZIP（带 stapled 票据），并出 .zip.sha256
+# 2b) 公证 staple 完成后重打分发 ZIP（带 stapled 票据）。
 rm -f "$ZIP" "$ZIP.sha256"
 ditto -c -k --keepParent "$APP" "$ZIP"
-(cd "$(dirname "$ZIP")" && shasum -a 256 "$(basename "$ZIP")") | tee "$ZIP.sha256"
 
 # 2c) Cloudflare Pages 单文件上限 25 MiB（ZIP 超限即失败，避免继续 DMG 公证）。
-# 超限时迁移到 R2（Pages Function + R2 binding，URL 不变），见 docs/development.md。
+# 超限时迁到 R2（Pages Function + R2 binding，URL 不变），见 docs/development.md。
 PAGES_LIMIT=$((25 * 1024 * 1024))
 size="$(stat -f%z "$ZIP")"
 if (( size > PAGES_LIMIT )); then
   echo "错误: $(basename "$ZIP") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
+  rm -f "$ZIP" "$ZIP.sha256"
   exit 1
 fi
+(cd "$(dirname "$ZIP")" && shasum -a 256 "$(basename "$ZIP")") | tee "$ZIP.sha256"
 
 # 3) 组装 DMG（App + /Applications 链接）
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mce-dmg.XXXXXX")"
@@ -121,18 +126,19 @@ rm -f "$DMG" "$DMG.sha256"
 hdiutil create -volname "macEverything" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 
-# 4) DMG 公证 + staple（挂在 DMG 上的分发路径也通过 Gatekeeper）
+# 4) Cloudflare Pages 单文件上限 25 MiB（DMG 超限即失败；先查再公证避免浪费）。
+size="$(stat -f%z "$DMG")"
+if (( size > PAGES_LIMIT )); then
+  echo "错误: $(basename "$DMG") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
+  rm -f "$DMG" "$DMG.sha256"
+  exit 1
+fi
+
+# 4b) DMG 公证 + staple（挂在 DMG 上的分发路径也通过 Gatekeeper）
 submit_and_require_accepted "$DMG"
 xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
-
-# 4b) Cloudflare Pages 单文件上限 25 MiB（DMG 超限即失败）。
-size="$(stat -f%z "$DMG")"
-if (( size > PAGES_LIMIT )); then
-  echo "错误: $(basename "$DMG") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
-  exit 1
-fi
 
 # 5) 摘要
 (cd "$(dirname "$DMG")" && shasum -a 256 "$(basename "$DMG")") | tee "$DMG.sha256"

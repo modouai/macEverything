@@ -516,8 +516,8 @@ fn open_update_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let (was_open, center) = {
         let mut s = lock_shared(shared);
         let was_open = s.update.window_open();
-        s.update.open_window();
-        (was_open, !was_open)
+        let center = s.update.request_open();
+        (was_open, center)
     };
     if !was_open {
         // 外观探测是原生调用:在共享锁外完成(锁纪律)，与设置窗同款；
@@ -606,11 +606,13 @@ pub(crate) fn update_updates_dir() -> std::path::PathBuf {
     }
 }
 
-/// 跳过某版本：写共享态 + 落盘 settings.toml（失败只记日志）。
+/// 跳过某版本：写共享态 + 落盘 settings.toml；写盘失败回滚内存态只记日志。
 pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, version: &str) {
     log::info!("跳过版本 v{version}");
-    let (data_dir, file, settings_open, update_open) = {
+    let (data_dir, file, settings_open, update_open, prev_update, prev_file) = {
         let mut s = lock_shared(shared);
+        let prev_update = s.update.skipped_version().map(str::to_owned);
+        let prev_file = s.settings.file.skipped_version.clone();
         s.update.set_skipped_version(Some(version.to_owned()));
         s.settings.file.skipped_version = Some(version.to_owned());
         (
@@ -618,10 +620,15 @@ pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
             s.settings.file.clone(),
             s.settings.open,
             s.update.window_open(),
+            prev_update,
+            prev_file,
         )
     };
     if let Err(err) = crate::settings::save(&data_dir, &file) {
         log::warn!("跳过版本写盘失败: {err}");
+        let mut s = lock_shared(shared);
+        s.update.set_skipped_version(prev_update);
+        s.settings.file.skipped_version = prev_file;
     }
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     ctx.request_repaint_of(palette_viewport_id());
@@ -637,11 +644,15 @@ pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
 static ELIGIBILITY_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 资格判定 worker 退出（含 panic）时复位在途标志。
-struct EligibilityRunningGuard;
+struct EligibilityRunningGuard {
+    armed: bool,
+}
 
 impl Drop for EligibilityRunningGuard {
     fn drop(&mut self) {
-        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+        if self.armed {
+            ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -668,7 +679,7 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
     let spawned = std::thread::Builder::new()
         .name("update-eligibility".to_owned())
         .spawn(move || {
-            let _running = EligibilityRunningGuard;
+            let mut running = EligibilityRunningGuard { armed: true };
             let _repaint = RepaintOnDrop(ctx_worker.clone());
             let mut size = size;
             let mut version = version;
@@ -694,6 +705,12 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
                             .release()
                             .map(|r| (r.target.size, r.target.version.clone()))
                     } else {
+                        // 在共享锁内释放在途标志（并解除 Drop 守卫）：若解锁后新的
+                        // spawn_update_eligibility 已在锁内看到 needs_eligibility=true，
+                        // 它随后的 compare_exchange 会成功；避免「旧 worker 已判无需补算、
+                        // 新调用却见标志仍为 true 而放弃」导致资格永久缺失的竞态。
+                        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+                        running.armed = false;
                         None
                     }
                 };
@@ -727,15 +744,20 @@ pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Con
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     ctx.request_repaint_of(update_window::viewport_id());
     let ctx_worker = ctx.clone();
+    let notify_ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("update-install".to_owned())
         .spawn(move || {
             let _repaint = RepaintOnDrop(ctx_worker.clone());
-            update::worker::run(job, id, tx, cancel);
+            update::worker::run(job, id, tx, cancel, move || {
+                notify_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                notify_ctx.request_repaint_of(update_window::viewport_id());
+            });
         });
     if let Err(err) = spawned {
-        log::warn!("更新安装线程启动失败: {err}");
-        lock_shared(shared).update.cancel_download();
+        lock_shared(shared)
+            .update
+            .install_thread_spawn_failed(&err.to_string());
         ctx.request_repaint_of(egui::ViewportId::ROOT);
         ctx.request_repaint_of(update_window::viewport_id());
     }
@@ -1842,6 +1864,17 @@ impl App {
                     }
                 }
                 TrayMsg::Quit => {
+                    // 校验/安装中与更新窗口关闭锁一致：拒绝退出，避免跳过 worker 清理
+                    // 留下停摆引擎/残留 incoming（安装完成时走 exit_for_update 的独立路径）。
+                    let phase = self.shared().update.phase().clone();
+                    if matches!(
+                        phase,
+                        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. }
+                    ) {
+                        log::warn!("托盘:更新校验/安装中,拒绝退出");
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        continue;
+                    }
                     // 退出只退 App,引擎常驻(product §5)。走 dev 退出按钮同一条干净
                     // 退出路径(置 quitting 放行根窗关闭 → eframe 收尾 → on_exit 还原
                     // 窗口类;`std::process::exit` 会跳过 on_exit,platform/mac.rs 的

@@ -42,7 +42,7 @@ pub fn download_file(
     dest: &Path,
     expected_host: &str,
     max_bytes: u64,
-    cancel: &AtomicBool,
+    cancel: std::sync::Arc<AtomicBool>,
     on_progress: &dyn Fn(u64, u64),
     no_progress_timeout: Duration,
 ) -> Result<(), DownloadError> {
@@ -77,6 +77,7 @@ pub fn download_file(
     let session = NSURLSession::sharedSession();
     let (tx, rx) = mpsc::channel::<Result<(), DownloadError>>();
     let dest_owned = dest.to_path_buf();
+    let cancel_owned = std::sync::Arc::clone(&cancel);
     let block: RcBlock<dyn Fn(*mut NSURL, *mut NSURLResponse, *mut NSError)> = RcBlock::new(
         move |location: *mut NSURL, response: *mut NSURLResponse, error: *mut NSError| {
             // SAFETY: Foundation 只在回调期间借用这些对象；handle_download_result
@@ -89,6 +90,7 @@ pub fn download_file(
                     &expected_host_owned,
                     max_bytes,
                     &dest_owned,
+                    cancel_owned.as_ref(),
                 )
             };
             let _ = tx.send(result);
@@ -121,9 +123,7 @@ pub fn download_file(
                 if received_u > max_bytes {
                     task.cancel();
                     let _ = rx.recv_timeout(Duration::from_secs(2));
-                    return Err(DownloadError::Failed(format!(
-                        "下载大小超过上限: {received_u}"
-                    )));
+                    return Err(DownloadError::TooLarge);
                 }
                 let total_u = if expected > 0 { expected as u64 } else { 0 };
                 on_progress(received_u, total_u);
@@ -163,6 +163,7 @@ unsafe fn handle_download_result(
     expected_host: &str,
     max_bytes: u64,
     dest: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), DownloadError> {
     if let Some(error) = error.as_ref() {
         let code = error.code() as i64;
@@ -202,9 +203,10 @@ unsafe fn handle_download_result(
     }
     let content_len = response.expectedContentLength();
     if content_len > i64::try_from(max_bytes).unwrap_or(i64::MAX) {
-        return Err(DownloadError::Failed(format!(
-            "响应过大: {content_len} 字节"
-        )));
+        return Err(DownloadError::TooLarge);
+    }
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(DownloadError::Cancelled);
     }
     let src = location
         .path()
@@ -216,9 +218,7 @@ unsafe fn handle_download_result(
         .map_err(|err| DownloadError::Failed(format!("写入安装包失败: {err}")))?;
     if copied as u64 > max_bytes {
         let _ = std::fs::remove_file(dest);
-        return Err(DownloadError::Failed(format!(
-            "下载文件过大: {copied} 字节"
-        )));
+        return Err(DownloadError::TooLarge);
     }
     Ok(())
 }
@@ -493,7 +493,38 @@ pub fn is_developer_id_signed_self() -> bool {
 }
 
 /// 派生 helper（`/bin/sh -c <脚本> ...`，独立进程组），输出追加重定向到 `log`。
-pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(), String> {
+/// 已派生的安装 helper 句柄。
+///
+/// 成功路径调用 [`InstallHelper::disarm`]（App 随即退出，helper 由 launchd 收养）；
+/// 失败/中止路径必须 [`InstallHelper::terminate`]（杀进程组并回收，避免 helper 在
+/// App 退出后按旧参数复活旧包，或留下僵尸子进程）。
+pub struct InstallHelper {
+    child: std::process::Child,
+    pid: u32,
+}
+
+impl InstallHelper {
+    #[cfg(test)]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// 终止整个 helper 进程组并回收子进程（失败路径调用）。
+    pub fn terminate(mut self) {
+        super::mac::kill_process_group(self.pid, libc::SIGKILL);
+        let _ = self.child.wait();
+    }
+
+    /// 交换成功：不再管理该子进程（不杀、不等）。
+    pub fn disarm(self) {
+        drop(self);
+    }
+}
+
+pub fn spawn_install_helper(
+    argv: &[std::ffi::OsString],
+    log: &Path,
+) -> Result<InstallHelper, String> {
     use std::os::unix::process::CommandExt;
     if let Some(parent) = log.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -515,9 +546,8 @@ pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(
     let child = cmd
         .spawn()
         .map_err(|err| format!("派生 helper 失败: {err}"))?;
-    // 不等待：helper 在 App 退出后继续运行并由 init 收养。
-    drop(child);
-    Ok(())
+    let pid = child.id();
+    Ok(InstallHelper { child, pid })
 }
 
 /// 原子交换两个同卷路径（`renameatx_np(RENAME_SWAP)`）：任何时刻两者都存在。
@@ -613,7 +643,7 @@ mod tests {
             marker.as_os_str().to_os_string(),
         ];
 
-        spawn_install_helper(&argv, &log_path).unwrap();
+        spawn_install_helper(&argv, &log_path).unwrap().disarm();
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut content = String::new();
@@ -631,6 +661,31 @@ mod tests {
             "helper 应写出标记文件，实得 {content:?}"
         );
         assert!(log_path.exists(), "日志文件应存在");
+    }
+
+    #[test]
+    fn install_helper_terminate_kills_process_group() {
+        use std::ffi::OsString;
+        let dir = TempDir::new("kill-helper");
+        let log_path = dir.path().join("install.log");
+        let argv = vec![
+            OsString::from("-c"),
+            OsString::from("sleep 30"),
+            OsString::from("sh"),
+        ];
+        let helper = spawn_install_helper(&argv, &log_path).unwrap();
+        let pid = helper.pid() as i32;
+        // 杀进程组前应存活。
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        helper.terminate();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("helper 进程组仍存活 pid={pid}");
     }
 
     #[test]

@@ -54,12 +54,24 @@ impl DaemonPaths {
     }
 }
 
+/// 连接 daemon 的底层实现：区分「未运行」（socket 不存在/无人监听）与其它 I/O 错误。
+fn connect_io(paths: &DaemonPaths) -> std::io::Result<UnixStream> {
+    let s = UnixStream::connect(paths.socket())?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(s)
+}
+
 /// 连接 daemon;连不上返回 None(调用方据此走离线降级)。
 pub fn connect(paths: &DaemonPaths) -> Option<UnixStream> {
-    let s = UnixStream::connect(paths.socket()).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
-    Some(s)
+    connect_io(paths).ok()
+}
+
+fn is_not_running_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// 单次请求事务:编码 → 写 → 读长度头 → 读体 → 解码。
@@ -469,8 +481,10 @@ pub fn stop(paths: &DaemonPaths) -> Result<StopOutcome> {
 /// 仅当 daemon 正在运行时停止它:未在运行返回 `Ok(None)`;连接/协议错误返回 Err。
 /// 与 `stop` 共用同一连接上的一次 Stop 往返(不区分「连不上」与「未在运行」的字符串)。
 pub fn stop_if_running(paths: &DaemonPaths) -> Result<Option<StopOutcome>> {
-    let Some(mut s) = connect(paths) else {
-        return Ok(None);
+    let mut s = match connect_io(paths) {
+        Ok(s) => s,
+        Err(err) if is_not_running_io_error(&err) => return Ok(None),
+        Err(err) => bail!("连接 daemon 失败: {err}"),
     };
     stop_connected(&mut s).map(Some)
 }
@@ -770,6 +784,29 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
         };
         assert_eq!(stop_if_running(&paths).unwrap(), None);
+    }
+
+    #[test]
+    fn not_running_error_classification_excludes_other_io_errors() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(
+                is_not_running_io_error(&std::io::Error::new(kind, "x")),
+                "{kind:?} 应视为未运行"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Other,
+        ] {
+            assert!(
+                !is_not_running_io_error(&std::io::Error::new(kind, "x")),
+                "{kind:?} 不得吞成未运行"
+            );
+        }
     }
 
     /// 桩 daemon 变体:捕获请求体(供线路三态断言)。

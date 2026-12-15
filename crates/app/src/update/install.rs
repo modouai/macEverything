@@ -153,34 +153,73 @@ pub fn helper_argv(
 }
 
 /// 启动清理：清空更新缓存目录内容，并删除安装目录里遗留的 incoming 目录。
-/// 失败只留痕（非关键路径）。
+/// helper 上一次的 install.log 在清空前摘录进主日志（它是「更新后 App 未启动」
+/// 的唯一现场）；目录读取失败留痕但不阻塞启动。
 pub fn cleanup_leftovers(updates_dir: &Path, target_bundle: Option<&Path>) {
-    if let Ok(entries) = std::fs::read_dir(updates_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let res = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(err) = res {
-                log::warn!("清理更新缓存失败({}): {err}", path.display());
+    let install_log = updates_dir.join("install.log");
+    if let Ok(bytes) = std::fs::read(&install_log) {
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(16 * 1024)]);
+            log::warn!(
+                "上次更新安装日志({}):\n{}",
+                install_log.display(),
+                text.trim()
+            );
+        }
+    }
+    match std::fs::read_dir(updates_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        log::warn!("清理更新缓存:读取目录项失败: {err}");
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let res = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if let Err(err) = res {
+                    log::warn!("清理更新缓存失败({}): {err}", path.display());
+                }
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!(
+            "清理更新缓存:读取目录失败({}): {err}",
+            updates_dir.display()
+        ),
     }
     if let Some(bundle) = target_bundle {
         if let Some(dir) = bundle.parent() {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if let Some(name) = name.to_str() {
-                        if is_incoming_leftover(name) {
-                            let path = entry.path();
-                            if let Err(err) = std::fs::remove_dir_all(&path) {
-                                log::warn!("清理遗留 incoming 失败({}): {err}", path.display());
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(err) => {
+                                log::warn!("清理遗留 incoming:读取目录项失败: {err}");
+                                continue;
+                            }
+                        };
+                        let name = entry.file_name();
+                        if let Some(name) = name.to_str() {
+                            if is_incoming_leftover(name) {
+                                let path = entry.path();
+                                if let Err(err) = std::fs::remove_dir_all(&path) {
+                                    log::warn!("清理遗留 incoming 失败({}): {err}", path.display());
+                                }
                             }
                         }
                     }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    log::warn!("清理遗留 incoming:读取目录失败({}): {err}", dir.display())
                 }
             }
         }
