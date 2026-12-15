@@ -463,8 +463,21 @@ pub fn stop(paths: &DaemonPaths) -> Result<StopOutcome> {
     let Some(mut s) = connect(paths) else {
         bail!("daemon 未在运行(无需停止)");
     };
+    stop_connected(&mut s)
+}
+
+/// 仅当 daemon 正在运行时停止它:未在运行返回 `Ok(None)`;连接/协议错误返回 Err。
+/// 与 `stop` 共用同一连接上的一次 Stop 往返(不区分「连不上」与「未在运行」的字符串)。
+pub fn stop_if_running(paths: &DaemonPaths) -> Result<Option<StopOutcome>> {
+    let Some(mut s) = connect(paths) else {
+        return Ok(None);
+    };
+    stop_connected(&mut s).map(Some)
+}
+
+fn stop_connected(s: &mut UnixStream) -> Result<StopOutcome> {
     match expect_ok(call(
-        &mut s,
+        s,
         &Request::Stop {
             v: protocol::PROTOCOL_VERSION,
         },
@@ -747,6 +760,16 @@ mod tests {
                 final_entry_count: 7,
             }
         );
+    }
+
+    /// 没有 daemon 在运行时 `stop_if_running` 返回 Ok(None)，不把「未在运行」当错误。
+    #[test]
+    fn stop_if_running_none_without_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DaemonPaths {
+            data_dir: dir.path().to_path_buf(),
+        };
+        assert_eq!(stop_if_running(&paths).unwrap(), None);
     }
 
     /// 桩 daemon 变体:捕获请求体(供线路三态断言)。

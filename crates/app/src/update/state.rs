@@ -418,6 +418,11 @@ impl UpdateState {
     #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 开始下载并安装；只在 `Available`（带安装包）或 `DownloadFailed` 时可开始。
     pub fn begin_download(&mut self) -> Option<(u64, Sender<UpdateEvent>, Arc<AtomicBool>)> {
+        // 旧 job 尚未被 tick 回收（如取消后 worker 仍在校验/安装或尚未退出）：
+        // 不得覆盖其接收端，否则两个工作线程会并发推进同一状态机。
+        if self.job.is_some() {
+            return None;
+        }
         let version = match &self.phase {
             UpdatePhase::Available { version } => version.clone(),
             UpdatePhase::DownloadFailed { version, .. } => version.clone(),
@@ -679,6 +684,10 @@ mod tests {
                 version: "2.9.0".into()
             }
         );
+        assert!(
+            state.begin_download().is_none(),
+            "取消后旧 job 仍存活时不得开始新下载"
+        );
 
         tx.send(UpdateEvent {
             job: id,
@@ -706,7 +715,7 @@ mod tests {
         };
         state.open_window();
 
-        let (_id, _tx, _) = state.begin_download().unwrap();
+        let (id, tx, _) = state.begin_download().unwrap();
         assert_eq!(state.close_window(), CloseResult::Cancelled);
         assert!(!state.window_open());
         assert_eq!(
@@ -715,6 +724,14 @@ mod tests {
                 version: "2.9.0".into()
             }
         );
+        // 旧 job 的取消终态事件到达并回收后，才能开始下一次下载。
+        assert!(state.begin_download().is_none(), "旧 job 在途时拒绝新下载");
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Failed(ApplyError::Cancelled),
+        })
+        .unwrap();
+        assert!(!state.tick());
 
         let (id2, tx2, _) = state.begin_download().unwrap();
         tx2.send(UpdateEvent {
@@ -932,6 +949,30 @@ mod tests {
             state.begin_at(Instant::now()).is_none(),
             "安装中(job 已回收)不得重查"
         );
+    }
+
+    #[test]
+    fn begin_download_rejected_while_cancelled_job_live() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (id, tx, _cancel) = state.begin_download().unwrap();
+        state.cancel_download();
+        assert!(matches!(state.phase(), UpdatePhase::Available { .. }));
+        // 取消只置位并回到 Available；worker 尚未给出终态前 job 仍存活。
+        assert!(state.begin_download().is_none());
+        assert_eq!(state.next_job_id, 2, "被拒绝的请求不得消耗 job 代号");
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Failed(ApplyError::Cancelled),
+        })
+        .unwrap();
+        assert!(!state.tick());
+        let (id2, _tx2, _cancel2) = state.begin_download().expect("job 回收后可重试");
+        assert!(id2 > id);
     }
 
     #[test]

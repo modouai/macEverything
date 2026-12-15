@@ -494,7 +494,7 @@ pub fn is_developer_id_signed_self() -> bool {
         .is_some_and(|team| !team.to_string().is_empty())
 }
 
-/// 派生 helper（`/bin/sh -c <脚本> ...`，独立进程组、脱离终端），输出重定向到 `log`。
+/// 派生 helper（`/bin/sh -c <脚本> ...`，独立进程组），输出追加重定向到 `log`。
 #[allow(dead_code)] // 安装流程（后续任务）消费
 pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
@@ -503,8 +503,7 @@ pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(
     }
     let log_file = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
+        .append(true)
         .open(log)
         .map_err(|err| format!("打开安装日志失败: {err}"))?;
     let log_err = log_file
