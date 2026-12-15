@@ -85,6 +85,7 @@ extern "C" {
         out: *mut u8,
     ) -> AXError;
     fn AXUIElementPerformAction(el: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, timeout_secs: f32) -> AXError;
     fn AXObserverCreate(pid: i32, callback: AXObserverCallback, out: *mut AXObserverRef)
         -> AXError;
     fn AXObserverAddNotification(
@@ -395,6 +396,27 @@ pub fn attr_settable(el: &AXRef, attr: &str) -> bool {
     // SAFETY:out 为本栈帧可写 Boolean 出参;CFStr 生命周期覆盖调用。
     let err = unsafe { AXUIElementIsAttributeSettable(el.raw(), a.raw(), &mut out) };
     err == AX_ERROR_SUCCESS && out != 0
+}
+
+/// 设 AX 调用超时(秒)。Finder 忙时不让单次查询把 tap 回调拖长。
+#[allow(dead_code)] // 后续任务接入
+pub fn set_messaging_timeout(el: &AXRef, secs: f32) {
+    // 返回码不阻断主流程(设置失败仅退化为系统默认等待)。
+    // SAFETY:el 为存活 AX 元素;常数参数。
+    unsafe { AXUIElementSetMessagingTimeout(el.raw(), secs) };
+}
+
+/// 释放一个 +1 的 CF 对象(跨模块 RAII 用;值为空则 no-op)。
+///
+/// SAFETY 契约:调用方保证 `p` 为调用方拥有的 +1 引用,且调用后不再使用 `p`
+/// (悬垂指针/重复释放在此处无法检测)。
+#[allow(dead_code)] // 后续任务接入
+pub unsafe fn cf_release(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY:调用方契约保证 p 为 +1 引用且此后不再使用。
+    unsafe { CFRelease(p) }
 }
 
 /// 执行元素动作(AXPress 等;「前往」按钮确认用)。
