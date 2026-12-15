@@ -548,6 +548,141 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
     }
 }
 
+/// 更新缓存根目录（`~/Library/Caches/macEverything/updates`）。
+pub(crate) fn update_updates_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home {
+        Some(home) => update::install::updates_dir(&home),
+        None => std::env::temp_dir().join("maceverything-updates"),
+    }
+}
+
+/// 跳过某版本：写共享态 + 落盘 settings.toml（失败只记日志）。
+#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
+pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, version: &str) {
+    log::info!("跳过版本 v{version}");
+    let (data_dir, file, settings_open) = {
+        let mut s = lock_shared(shared);
+        s.update.set_skipped_version(Some(version.to_owned()));
+        s.settings.file.skipped_version = Some(version.to_owned());
+        (
+            s.settings.data_dir.clone(),
+            s.settings.file.clone(),
+            s.settings.open,
+        )
+    };
+    if let Err(err) = crate::settings::save(&data_dir, &file) {
+        log::warn!("跳过版本写盘失败: {err}");
+    }
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(palette_viewport_id());
+    if settings_open {
+        ctx.request_repaint_of(settings::viewport_id());
+    }
+}
+
+/// 资格判定工作线程：只对已发现且带安装包的版本执行一次。
+#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
+pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let (needs, size) = {
+        let s = lock_shared(shared);
+        let needs = s.update.needs_eligibility();
+        let size = s.update.release().map(|r| r.target.size).unwrap_or(0);
+        (needs, size)
+    };
+    if !needs {
+        return;
+    }
+    let shared_worker = Arc::clone(shared);
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-eligibility".to_owned())
+        .spawn(move || {
+            let _repaint = RepaintOnDrop(ctx.clone());
+            let result = match platform::current_bundle_path() {
+                None => Err(update::install::InstallBlock::NoBundle),
+                Some(bundle) => {
+                    let signed = platform::is_developer_id_signed_self();
+                    update::install::evaluate(&update::install::SystemFs, &bundle, signed, size)
+                }
+            };
+            {
+                let mut s = lock_shared(&shared_worker);
+                s.update.set_eligibility(result);
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    if let Err(err) = spawned {
+        log::warn!("资格判定线程启动失败: {err}");
+        lock_shared(shared)
+            .update
+            .set_eligibility(Err(update::install::InstallBlock::NoBundle));
+    }
+}
+
+/// 开始下载并安装（调用方须已确认可安装）：所有阻塞操作在 `update-install` 线程。
+#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
+pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let Some((job, id, tx, cancel)) = prepare_install_job(shared) else {
+        return;
+    };
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    let ctx_worker = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-install".to_owned())
+        .spawn(move || {
+            let _repaint = RepaintOnDrop(ctx_worker.clone());
+            update::worker::run(job, id, tx, cancel);
+        });
+    if let Err(err) = spawned {
+        log::warn!("更新安装线程启动失败: {err}");
+        lock_shared(shared).update.cancel_download();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// 组装安装任务的输入并转入下载态；任何构造失败都会回滚状态。
+/// 锁只覆盖状态读写与 `begin_download`，平台查询都在锁外。
+fn prepare_install_job(
+    shared: &Arc<Mutex<Shared>>,
+) -> Option<(
+    update::worker::InstallJob,
+    u64,
+    Sender<update::UpdateEvent>,
+    Arc<AtomicBool>,
+)> {
+    let (release, id, tx, cancel, data_dir) = {
+        let mut s = lock_shared(shared);
+        let Some(release) = s.update.release().map(|r| r.target.clone()) else {
+            log::warn!("开始更新:缺少安装包信息,忽略");
+            return None;
+        };
+        let (id, tx, cancel) = s.update.begin_download()?;
+        (release, id, tx, cancel, s.settings.data_dir.clone())
+    };
+    let Some(bundle) = platform::current_bundle_path() else {
+        log::warn!("开始更新:取不到当前 bundle 路径");
+        lock_shared(shared).update.cancel_download();
+        return None;
+    };
+    let Some(incoming) = update::install::incoming_path(&bundle, std::process::id()) else {
+        log::warn!("开始更新:无法计算 incoming 路径");
+        lock_shared(shared).update.cancel_download();
+        return None;
+    };
+    let updates_dir = update_updates_dir();
+    let job = update::worker::InstallJob {
+        release,
+        bundle,
+        incoming,
+        log_path: updates_dir.join("install.log"),
+        updates_dir,
+        expected_host: update::host_of(&update::manifest_url()).unwrap_or_default(),
+        paths: client::DaemonPaths { data_dir },
+    };
+    Some((job, id, tx, cancel))
+}
+
 /// 打开完整窗口(托盘「打开完整窗口」/「缺口面板」/⌥⇧F 直达共用):
 /// 聚焦搜索框 + 补查引擎状态后原生唤到前台(原生调用在锁外,见锁纪律)。
 fn results_open(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {

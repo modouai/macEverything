@@ -47,6 +47,13 @@ fn main() -> anyhow::Result<()> {
         data_dir: data_dir()?,
     };
 
+    // 启动清理：上次更新遗留的缓存与安装目录里的 incoming 目录。
+    if let Some(home) = std::env::var_os("HOME") {
+        let updates_dir = update::install::updates_dir(std::path::Path::new(&home));
+        let bundle = platform::current_bundle_path();
+        update::install::cleanup_leftovers(&updates_dir, bundle.as_deref());
+    }
+
     // 0) 单实例(eframe 前):二次启动在 acquire 内「唤起已有实例 + exit(0)」
     let (instance, incoming) = single_instance::acquire(&paths)?;
 
