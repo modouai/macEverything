@@ -66,6 +66,14 @@ pub fn settings_window_titles() -> [&'static str; 2] {
     ]
 }
 
+/// 更新窗口可接受的两种原生标题（中/英，查找时同时匹配）。
+pub fn update_window_titles() -> [&'static str; 2] {
+    [
+        crate::i18n::strings(crate::i18n::Lang::ZhHans).update_window_title,
+        crate::i18n::strings(crate::i18n::Lang::En).update_window_title,
+    ]
+}
+
 /// 悬浮条最大宽(视觉稿 §1.1/§2.2 = 700;ui 侧 `tokens::PANEL_W` 编译期互钉)。
 pub const PALETTE_MAX_W: f64 = 700.0;
 
@@ -528,6 +536,32 @@ pub fn show_settings_window(center: bool) -> anyhow::Result<()> {
     {
         let _ = center;
         Err(anyhow::anyhow!("非 macOS:设置窗口原生定位/置前不可用"))
+    }
+}
+
+/// 原生居中/置前更新窗口。
+#[allow(dead_code)] // 更新窗口打开路径（接线任务）消费
+pub fn show_update_window(center: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::show_update_window(center)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = center;
+        Err(anyhow::anyhow!("非 macOS"))
+    }
+}
+
+/// 更新窗口当前原生可见性（未创建/非主线程 → None）。
+pub fn update_window_visible() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::update_window_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

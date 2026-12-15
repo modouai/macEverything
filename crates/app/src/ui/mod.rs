@@ -89,6 +89,7 @@ pub mod theme;
 pub mod tokens;
 mod update_bar;
 mod update_tokens;
+mod update_window;
 pub mod window_tokens;
 
 use eframe::egui;
@@ -499,6 +500,37 @@ fn open_settings(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     log::info!(
         "打开设置窗口(此前{};{})",
+        if was_open { "已打开" } else { "隐藏" },
+        if center {
+            "首次居中"
+        } else {
+            "保持位置/置前"
+        }
+    );
+}
+
+/// 打开更新窗口：置开窗态、触发资格判定（一次）、原生居中/置前。
+#[allow(dead_code)] // 更新窗口入口（Task 13/14 接线）消费
+fn open_update_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let (was_open, center) = {
+        let mut s = lock_shared(shared);
+        let was_open = s.update.window_open();
+        s.update.open_window();
+        (was_open, !was_open)
+    };
+    spawn_update_eligibility(shared, ctx);
+    if let Err(err) = platform::show_update_window(center) {
+        log::warn!("更新窗口原生定位/置前失败,退回 egui 命令:{err}");
+        ctx.send_viewport_cmd_to(
+            update_window::viewport_id(),
+            egui::ViewportCommand::Visible(true),
+        );
+        ctx.send_viewport_cmd_to(update_window::viewport_id(), egui::ViewportCommand::Focus);
+    }
+    ctx.request_repaint_of(update_window::viewport_id());
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    log::info!(
+        "打开更新窗口(此前{};{})",
         if was_open { "已打开" } else { "隐藏" },
         if center {
             "首次居中"
@@ -2349,6 +2381,14 @@ impl eframe::App for App {
             settings::viewport_id(),
             settings::builder(),
             move |ui, _class| settings::draw(ui, &shared),
+        );
+
+        // 更新窗口第五视口:常驻注册(deferred;与设置同模式,隐藏走 Visible(false))。
+        let shared = Arc::clone(&self.shared);
+        ctx.show_viewport_deferred(
+            update_window::viewport_id(),
+            update_window::builder(),
+            move |ui, _class| update_window::draw(ui, &shared),
         );
 
         // 保存面板目录助手浮层第四视口:常驻注册(deferred;隐藏不销毁)。

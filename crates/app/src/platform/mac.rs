@@ -127,8 +127,8 @@ pub fn kill_process_group(pid: u32, signal: i32) {
 
 /// 悬浮条窗口标题(定义在 facade,ui 与平台层共用;`NSApp.windows()` 中按此定位)。
 use super::{
-    monotonic_ms, palette_width, settings_window_titles, MenuEntry, SpaceChange, ICON_PX,
-    OVERLAY_TITLE, PALETTE_TITLE,
+    monotonic_ms, palette_width, settings_window_titles, update_window_titles, MenuEntry,
+    SpaceChange, ICON_PX, OVERLAY_TITLE, PALETTE_TITLE,
 };
 use crate::ui::overlay::{OVERLAY_H, OVERLAY_W};
 use crate::ui::overlay_layout;
@@ -1367,6 +1367,51 @@ pub fn show_settings_window(center: bool) -> Result<()> {
     Ok(())
 }
 
+/// 更新窗口原生居中/置前（与 `show_settings_window` 同模式；更新窗口不参与缩窗，
+/// 无需恢复 contentSize）。
+pub fn show_update_window(center: bool) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Err(anyhow!("show_update_window 非主线程调用"));
+    };
+    let root = PALETTE.with(|cell| cell.borrow().root.clone());
+    let win = find_window_by_title(mtm, root.as_deref(), &update_window_titles())
+        .ok_or_else(|| anyhow!("更新窗口未就绪(视口尚未创建)"))?;
+    cancel_surface_shrink();
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+    if win.isMiniaturized() {
+        win.deminiaturize(None);
+        log::info!("更新窗口最小化中:deminiaturize 恢复");
+    }
+    if center {
+        let visible = screen_with_point(mtm, NSEvent::mouseLocation())
+            .map(|s| s.visibleFrame())
+            .unwrap_or_else(|| {
+                NSScreen::mainScreen(mtm)
+                    .map(|s| s.visibleFrame())
+                    .unwrap_or_else(|| {
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1920.0, 1080.0))
+                    })
+            });
+        let frame = win.frame();
+        let origin = settings_origin(visible, frame.size.width, frame.size.height);
+        win.setFrameOrigin(origin);
+    }
+    win.orderFrontRegardless();
+    win.makeKeyWindow();
+    let f = win.frame();
+    log::info!(
+        "更新窗口唤起:center={center} isVisible={} isKey={} frame={:.0}x{:.0}@({:.0},{:.0})",
+        win.isVisible(),
+        win.isKeyWindow(),
+        f.size.width,
+        f.size.height,
+        f.origin.x,
+        f.origin.y
+    );
+    Ok(())
+}
+
 /// 设置窗口原点(AppKit 坐标,左下角;纯函数,单测钉住):可见区内居中并 clamp
 /// (四周留 `EDGE_MARGIN`)。
 ///
@@ -2093,6 +2138,13 @@ pub fn settings_visible() -> Option<bool> {
     let mtm = MainThreadMarker::new()?;
     let root = PALETTE.with(|cell| cell.borrow().root.clone());
     find_window_by_title(mtm, root.as_deref(), &settings_window_titles()).map(|w| w.isVisible())
+}
+
+/// 更新窗口当前原生可见性（按标题回读；未创建/非主线程 → None）。
+pub fn update_window_visible() -> Option<bool> {
+    let mtm = MainThreadMarker::new()?;
+    let root = PALETTE.with(|cell| cell.borrow().root.clone());
+    find_window_by_title(mtm, root.as_deref(), &update_window_titles()).map(|w| w.isVisible())
 }
 
 /// 浮层窗当前原生可见性(诊断用;未创建/非主线程 → None)。

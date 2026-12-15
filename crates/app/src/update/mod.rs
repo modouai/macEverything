@@ -83,6 +83,19 @@ pub fn open_download_page() -> Result<(), String> {
     open_url(download_page(crate::i18n::lang()))
 }
 
+/// 官网更新日志页（按指定界面语言）。
+pub fn changelog_page(lang: crate::i18n::Lang) -> &'static str {
+    match lang {
+        crate::i18n::Lang::ZhHans => "https://maceverything.modouai.dev/changelog/",
+        crate::i18n::Lang::En => "https://maceverything.modouai.dev/en/changelog/",
+    }
+}
+
+/// 用默认浏览器打开更新日志；失败返回可读错误（调用方只记日志）。
+pub fn open_changelog() -> Result<(), String> {
+    open_url(changelog_page(crate::i18n::lang()))
+}
+
 /// 官网首页（版本行「官网」链接指向这里）。
 pub const WEBSITE_URL: &str = "https://maceverything.modouai.dev/";
 
@@ -418,6 +431,14 @@ mod tests {
         assert_eq!(
             download_page(crate::i18n::Lang::En),
             "https://maceverything.modouai.dev/en/#download"
+        );
+        assert_eq!(
+            changelog_page(crate::i18n::Lang::ZhHans),
+            "https://maceverything.modouai.dev/changelog/"
+        );
+        assert_eq!(
+            changelog_page(crate::i18n::Lang::En),
+            "https://maceverything.modouai.dev/en/changelog/"
         );
 
         // 标星引导的仓库地址不得误改。
