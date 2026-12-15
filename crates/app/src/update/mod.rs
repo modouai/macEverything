@@ -49,7 +49,12 @@ pub fn fetch_and_evaluate() -> CheckOutcome {
     log::info!("检查更新: {url}");
     let expected_host = host_of(&url).unwrap_or_default();
     match crate::platform::fetch_url_bytes(&url, REQUEST_TIMEOUT, MAX_BODY) {
-        Ok(bytes) => evaluate(&bytes, CURRENT_VERSION, "0.0.0", &expected_host),
+        Ok(bytes) => evaluate(
+            &bytes,
+            CURRENT_VERSION,
+            &crate::platform::macos_version(),
+            &expected_host,
+        ),
         Err(err) => CheckOutcome::Failed(err),
     }
 }

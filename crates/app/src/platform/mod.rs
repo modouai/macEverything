@@ -1058,6 +1058,58 @@ pub fn download_file(
     }
 }
 
+/// 新包校验失败分类。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    Version,
+    Signature(String),
+    Other(String),
+}
+
+/// 当前 App 的 `.app` 包路径（非 `.app` 形态返回 None）。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn current_bundle_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::current_bundle_path()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// 校验解包后的新 App（签名 + 版本）。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn verify_app_bundle(
+    new_app: &std::path::Path,
+    expected_version: &str,
+) -> Result<(), VerifyError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::verify_app_bundle(new_app, expected_version)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (new_app, expected_version);
+        Err(VerifyError::Other("非 macOS:签名校验不可用".to_owned()))
+    }
+}
+
+/// 本进程是否 Developer ID 签名。
+#[allow(dead_code)] // 安装资格判定（后续任务）消费
+pub fn is_developer_id_signed_self() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::is_developer_id_signed_self()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 文件流式 SHA-256（十六进制小写）。
 #[allow(dead_code)]
 pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {

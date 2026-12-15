@@ -10,12 +10,18 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::runtime::AnyObject;
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFURL};
 use objc2_foundation::{
-    NSError, NSHTTPURLResponse, NSMutableURLRequest, NSProcessInfo, NSString,
+    NSBundle, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSProcessInfo, NSString,
     NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURL,
 };
+use objc2_security::{
+    kSecCSCheckAllArchitectures, kSecCSRequirementInformation, kSecCSSigningInformation,
+    kSecCSStrictValidate, kSecCodeInfoTeamIdentifier, SecCSFlags, SecCode, SecRequirement,
+    SecStaticCode,
+};
 
-use super::DownloadError;
+use super::{DownloadError, VerifyError};
 
 /// 运行中 macOS 版本（"14.6.1"）。
 pub fn macos_version() -> String {
@@ -284,6 +290,197 @@ pub fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 当前运行 App 的 `.app` 包路径（规范化；非 `.app` 形态返回 None）。
+pub fn current_bundle_path() -> Option<PathBuf> {
+    let path = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
+    if path.extension().and_then(|e| e.to_str()) != Some("app") {
+        return None;
+    }
+    path.canonicalize().ok()
+}
+
+/// 读 `.app` 的 `CFBundleShortVersionString` 与 `CFBundleIdentifier`。
+fn bundle_info(bundle: &Path) -> Result<(String, String), VerifyError> {
+    let bundle_str = bundle
+        .to_str()
+        .ok_or_else(|| VerifyError::Other("bundle 路径非 UTF-8".to_owned()))?;
+    let ns_bundle = NSBundle::bundleWithPath(&NSString::from_str(bundle_str))
+        .ok_or_else(|| VerifyError::Other(format!("不是有效的 bundle: {bundle_str}")))?;
+    let get = |key: &str| -> String {
+        ns_bundle
+            .objectForInfoDictionaryKey(&NSString::from_str(key))
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    Ok((get("CFBundleShortVersionString"), get("CFBundleIdentifier")))
+}
+
+/// 取本进程的 designated requirement（Developer ID 签名 = identifier + Team ID）。
+fn self_designated_requirement() -> Result<CFRetained<SecRequirement>, VerifyError> {
+    let mut code_ptr: *mut SecCode = std::ptr::null_mut();
+    // SAFETY: 输出指针有效；成功后 raw 为 +1 引用，交给 CFRetained 释放。
+    let status =
+        unsafe { SecCode::copy_self(SecCSFlags(0), std::ptr::NonNull::from(&mut code_ptr)) };
+    if status != 0 || code_ptr.is_null() {
+        return Err(VerifyError::Signature(format!(
+            "SecCodeCopySelf 失败: {status}"
+        )));
+    }
+    let self_code = unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(code_ptr)) };
+
+    let mut static_ptr: *const SecStaticCode = std::ptr::null();
+    // SAFETY: 输出指针有效；成功后为 +1 引用。
+    let status = unsafe {
+        SecCode::copy_static_code(
+            &self_code,
+            SecCSFlags(0),
+            std::ptr::NonNull::from(&mut static_ptr),
+        )
+    };
+    if status != 0 || static_ptr.is_null() {
+        return Err(VerifyError::Signature(format!(
+            "SecCodeCopyStaticCode 失败: {status}"
+        )));
+    }
+    let self_static = unsafe {
+        CFRetained::from_raw(std::ptr::NonNull::new_unchecked(
+            static_ptr.cast::<SecStaticCode>().cast_mut(),
+        ))
+    };
+
+    let mut req_ptr: *mut SecRequirement = std::ptr::null_mut();
+    // SAFETY: 输出指针有效；成功后为 +1 引用。
+    let status = unsafe {
+        SecCode::copy_designated_requirement(
+            &self_static,
+            SecCSFlags(0),
+            std::ptr::NonNull::from(&mut req_ptr),
+        )
+    };
+    if status != 0 || req_ptr.is_null() {
+        return Err(VerifyError::Signature(format!(
+            "SecCodeCopyDesignatedRequirement 失败: {status}"
+        )));
+    }
+    Ok(unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(req_ptr)) })
+}
+
+/// 校验 `Info.plist` 版本并返回 bundle 路径对应的 SecStaticCode。
+fn version_checked_static_code(
+    new_app: &Path,
+    expected_version: &str,
+) -> Result<CFRetained<SecStaticCode>, VerifyError> {
+    let (version, _bundle_id) = bundle_info(new_app)?;
+    let expected = crate::update::Version::parse(expected_version).map_err(VerifyError::Other)?;
+    let actual = crate::update::Version::parse(&version)
+        .map_err(|err| VerifyError::Other(format!("新包版本号非法: {err}")))?;
+    if actual != expected {
+        return Err(VerifyError::Version);
+    }
+    let url = CFURL::from_file_path(new_app)
+        .ok_or_else(|| VerifyError::Other("CFURL 创建失败".to_owned()))?;
+    let mut static_ptr: *const SecStaticCode = std::ptr::null();
+    // SAFETY: 输出指针有效；成功后为 +1 引用。
+    let status = unsafe {
+        SecStaticCode::create_with_path(
+            &url,
+            SecCSFlags(0),
+            std::ptr::NonNull::from(&mut static_ptr),
+        )
+    };
+    if status != 0 || static_ptr.is_null() {
+        return Err(VerifyError::Signature(format!(
+            "SecStaticCodeCreateWithPath 失败: {status}"
+        )));
+    }
+    Ok(unsafe {
+        CFRetained::from_raw(std::ptr::NonNull::new_unchecked(
+            static_ptr.cast::<SecStaticCode>().cast_mut(),
+        ))
+    })
+}
+
+/// 严格校验（全部架构 + strict）并满足给定 requirement。
+fn verify_static_code_with_requirement(
+    new_app: &Path,
+    expected_version: &str,
+    requirement: &SecRequirement,
+) -> Result<(), VerifyError> {
+    let new_static = version_checked_static_code(new_app, expected_version)?;
+    let flags = SecCSFlags(kSecCSCheckAllArchitectures | kSecCSStrictValidate);
+    // SAFETY: new_static 与 requirement 均为有效引用。
+    let status = unsafe { new_static.check_validity(flags, Some(requirement)) };
+    if status != 0 {
+        return Err(VerifyError::Signature(format!(
+            "签名校验未通过(designated requirement): {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验解包后的新 App：严格签名校验（含全部架构）+ 满足本进程的 designated
+/// requirement（同一 bundle ID 与 Team ID）+ 版本号与清单一致。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn verify_app_bundle(new_app: &Path, expected_version: &str) -> Result<(), VerifyError> {
+    let requirement = self_designated_requirement()?;
+    verify_static_code_with_requirement(new_app, expected_version, &requirement)
+}
+
+/// 本进程是否 Developer ID 签名（取 Team ID 非空；ad-hoc / 未签名返回 false）。
+#[allow(dead_code)] // 安装资格判定（后续任务）消费
+pub fn is_developer_id_signed_self() -> bool {
+    let mut code_ptr: *mut SecCode = std::ptr::null_mut();
+    // SAFETY: 输出指针有效；成功后为 +1 引用。
+    let status =
+        unsafe { SecCode::copy_self(SecCSFlags(0), std::ptr::NonNull::from(&mut code_ptr)) };
+    if status != 0 || code_ptr.is_null() {
+        return false;
+    }
+    let self_code = unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(code_ptr)) };
+    let mut static_ptr: *const SecStaticCode = std::ptr::null();
+    // SAFETY: 输出指针有效；成功后为 +1 引用。
+    let status = unsafe {
+        SecCode::copy_static_code(
+            &self_code,
+            SecCSFlags(0),
+            std::ptr::NonNull::from(&mut static_ptr),
+        )
+    };
+    if status != 0 || static_ptr.is_null() {
+        return false;
+    }
+    let self_static = unsafe {
+        CFRetained::from_raw(std::ptr::NonNull::new_unchecked(
+            static_ptr.cast::<SecStaticCode>().cast_mut(),
+        ))
+    };
+    let info_flags = SecCSFlags(kSecCSSigningInformation | kSecCSRequirementInformation);
+    let mut info: *const CFDictionary = std::ptr::null();
+    // SAFETY: output pointer valid; +1 reference on success.
+    let status = unsafe {
+        SecCode::copy_signing_information(
+            &self_static,
+            info_flags,
+            std::ptr::NonNull::from(&mut info),
+        )
+    };
+    if status != 0 || info.is_null() {
+        return false;
+    }
+    // SAFETY: Security returns a dictionary keyed by CFString; only the known
+    // TeamIdentifier key is queried, and the dictionary is released by CFRetained.
+    let dict = unsafe {
+        CFRetained::from_raw(std::ptr::NonNull::new_unchecked(
+            info.cast::<CFDictionary<CFString, CFString>>().cast_mut(),
+        ))
+    };
+    // SAFETY: `kSecCodeInfoTeamIdentifier` is a static CFString reference.
+    let key: &CFString = unsafe { kSecCodeInfoTeamIdentifier };
+    dict.get(key)
+        .is_some_and(|team| !team.to_string().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +625,137 @@ mod tests {
                 .permissions()
                 .mode();
         assert!(mode & 0o111 != 0, "可执行位保留");
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    /// 测试临时目录：Drop 时清理（断言失败也不遗留）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("mce-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn current_bundle_path_none_in_test_binary() {
+        assert!(
+            current_bundle_path().is_none(),
+            "cargo test 二进制不是 .app，应返回 None"
+        );
+    }
+
+    #[test]
+    fn is_developer_id_signed_self_false_for_test_binary() {
+        assert!(
+            !is_developer_id_signed_self(),
+            "ad-hoc/linker 签名的测试二进制不应被判为 Developer ID 签名"
+        );
+    }
+
+    fn requirement_from_string(text: &str) -> CFRetained<SecRequirement> {
+        let cf_text = CFString::from_str(text);
+        let mut req_ptr: *mut SecRequirement = std::ptr::null_mut();
+        // SAFETY: 输出指针有效；成功后为 +1 引用。
+        let status = unsafe {
+            SecRequirement::create_with_string(
+                &cf_text,
+                SecCSFlags(0),
+                std::ptr::NonNull::from(&mut req_ptr),
+            )
+        };
+        assert_eq!(status, 0, "SecRequirementCreateWithString 失败: {status}");
+        unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(req_ptr)) }
+    }
+
+    /// 实机校验：对 Developer ID 签名的真实 2.8.3 包做正向校验、篡改资源后
+    /// strict 校验必须失败、版本不符须返回 `Version`。
+    ///
+    /// 注意：此处显式构造 Developer ID requirement（进程本身是 cargo test
+    /// 二进制，其 designated requirement 为 cdhash，不适用于真实包）。
+    #[test]
+    #[ignore = "实机：依赖 release/ 产物与 Developer ID 签名"]
+    fn verify_real_bundle_and_tamper() {
+        let temp = TempDir::new("verify-real");
+        let source_app = match std::env::var_os("MCE_VERIFY_APP") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let zip = std::env::var_os("MCE_VERIFY_ZIP")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../release/macEverything-2.8.3.zip")
+                    });
+                if !zip.exists() {
+                    eprintln!("跳过: 未找到 {}", zip.display());
+                    return;
+                }
+                let out = temp.path().join("unzipped");
+                std::fs::create_dir_all(&out).unwrap();
+                extract_zip(&zip, &out).unwrap();
+                out.join("macEverything.app")
+            }
+        };
+        if !source_app.is_dir() {
+            eprintln!("跳过: 未找到 {}", source_app.display());
+            return;
+        }
+
+        let expected_version =
+            std::env::var("MCE_VERIFY_VERSION").unwrap_or_else(|_| "2.8.3".to_owned());
+        let expected_bundle_id = std::env::var("MCE_VERIFY_BUNDLE_ID")
+            .unwrap_or_else(|_| "com.gwork.maceverything".to_owned());
+        let (version, bundle_id) = bundle_info(&source_app).unwrap();
+        assert_eq!(version, expected_version, "CFBundleShortVersionString");
+        assert_eq!(bundle_id, expected_bundle_id, "CFBundleIdentifier");
+
+        let requirement = requirement_from_string(&format!(
+            "anchor apple generic and identifier \"{expected_bundle_id}\" and certificate leaf[subject.OU] = \"T6DVWYR4MC\""
+        ));
+
+        verify_static_code_with_requirement(&source_app, &expected_version, &requirement)
+            .expect("Developer ID 签名的真实包应通过校验");
+        eprintln!("正向校验通过: {bundle_id} {version}");
+
+        match verify_static_code_with_requirement(&source_app, "0.0.1", &requirement) {
+            Err(VerifyError::Version) => {}
+            other => panic!("版本不符应返回 Version，实得 {other:?}"),
+        }
+
+        let tampered_root = temp.path().join("tampered");
+        std::fs::create_dir_all(&tampered_root).unwrap();
+        let tampered_app = tampered_root.join("macEverything.app");
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .arg(&source_app)
+            .arg(&tampered_app)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ditto 复制 bundle 失败");
+        let resources = tampered_app.join("Contents/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(resources.join("mce-tamper.txt"), b"tamper").unwrap();
+        match verify_static_code_with_requirement(&tampered_app, &expected_version, &requirement) {
+            Err(VerifyError::Signature(msg)) => {
+                eprintln!("篡改资源被拒: {msg}");
+            }
+            other => panic!("篡改资源后应返回 Signature，实得 {other:?}"),
+        }
     }
 }
