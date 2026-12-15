@@ -20,7 +20,7 @@ pub enum InstallBlock {
 pub trait InstallFs {
     /// 目录是否可写（`access(W_OK)`）。
     fn dir_writable(&self, dir: &Path) -> bool;
-    /// 所在卷是否只读（`statvfs` 的 `MNT_RDONLY`）。
+    /// 所在卷是否只读（`statvfs` 的 `ST_RDONLY`）。
     fn volume_read_only(&self, path: &Path) -> bool;
     /// 所在卷是否支持 `RENAME_SWAP`（APFS / HFS）。
     fn volume_supports_swap(&self, path: &Path) -> bool;
@@ -98,9 +98,11 @@ pub fn incoming_path(target_bundle: &Path, pid: u32) -> Option<PathBuf> {
     Some(dir.join(format!(".macEverything-incoming-{pid}.app")))
 }
 
-/// 安装目录里是否遗留了上次的 incoming。
+/// 安装目录里是否遗留了上次的 incoming（`.macEverything-incoming-<pid>.app`）。
 pub fn is_incoming_leftover(name: &str) -> bool {
-    name.starts_with(".macEverything-incoming-") && name.ends_with(".app")
+    name.strip_prefix(".macEverything-incoming-")
+        .and_then(|rest| rest.strip_suffix(".app"))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 更新缓存根目录（`~/Library/Caches/macEverything/updates`）。
@@ -112,7 +114,9 @@ pub fn updates_dir(home: &Path) -> PathBuf {
 }
 
 /// 某版本的暂存目录与 zip 路径。
+/// `version` 须为规范化的 `Version::display()`（不含路径分隔符）。
 pub fn staging_paths(updates_dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+    debug_assert!(!version.contains(['/', '\\']));
     let dir = updates_dir.join(version);
     let zip = dir.join(format!("macEverything-{version}.zip"));
     (dir, zip)
@@ -121,7 +125,8 @@ pub fn staging_paths(updates_dir: &Path, version: &str) -> (PathBuf, PathBuf) {
 /// helper 脚本（常量，单测钉住）。`$1` pid / `$2` incoming / `$3` target / `$4` log。
 pub const HELPER_SCRIPT: &str = "#!/bin/sh\nset -u\nlog=\"$4\"\ni=0\nwhile kill -0 \"$1\" 2>/dev/null; do\n  i=$((i + 1))\n  if [ \"$i\" -gt 600 ]; then echo \"timeout: app still running\" >>\"$log\"; exit 1; fi\n  sleep 0.1\ndone\nopen -g \"$3\" >>\"$log\" 2>&1 || echo \"open failed: $?\" >>\"$log\"\nrm -rf \"$2\" >>\"$log\" 2>&1\n";
 
-/// `/bin/sh` 的完整 argv：`-c <脚本> mce-update-helper <pid> <incoming> <target> <log>`。
+/// `/bin/sh` 的参数（不含 `/bin/sh` 本体，由调用方给出）：
+/// `-c <脚本> mce-update-helper <pid> <incoming> <target> <log>`。
 /// 路径只经位置参数传入，不拼进脚本文本。
 pub fn helper_argv(
     pid: u32,
@@ -198,35 +203,34 @@ impl InstallFs for SystemFs {
         let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
             return true;
         };
+        // SAFETY: libc::statvfs 是 POD（全零为合法位模式），随后由 statvfs(3) 填充。
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: statvfs(3) 只读传入路径并写结构体。
         if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
             return true;
         }
-        // MNT_RDONLY 在 macOS 上位于 f_flag 低位。
-        (s.f_flag as u64 & libc::MNT_RDONLY as u64) != 0
+        (s.f_flag & libc::ST_RDONLY) != 0
     }
 
     fn volume_supports_swap(&self, path: &Path) -> bool {
         let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
             return false;
         };
+        // SAFETY: libc::statfs 是 POD（全零为合法位模式），随后由 statfs(2) 填充。
         let mut s: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: statfs(2) 只读传入路径并写结构体。
         if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
             return false;
         }
-        // SAFETY: f_fstypename 为 NUL 结尾的定长数组，由内核填充。
-        let name = unsafe {
-            std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr())
-                .to_str()
-                .unwrap_or("")
-        };
-        matches!(name, "apfs" | "hfs")
+        // f_fstypename 为内核填充的定长 NUL 结尾 C 字符数组；按字节切片取前缀。
+        let bytes: Vec<u8> = s.f_fstypename.iter().map(|c| *c as u8).collect();
+        let name = &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len())];
+        matches!(name, b"apfs" | b"hfs")
     }
 
     fn free_bytes(&self, path: &Path) -> Option<u64> {
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        // SAFETY: libc::statvfs 是 POD（全零为合法位模式），随后由 statvfs(3) 填充。
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: 同 volume_read_only。
         if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
@@ -410,6 +414,16 @@ mod tests {
             bundle_from_exe(Path::new("/Applications/Foo.app/Contents/Resources/x")),
             None
         );
+        assert_eq!(
+            bundle_from_exe(Path::new("/Applications/Foo.app/NotContents/MacOS/x")),
+            None,
+            "第三级目录必须是 Contents"
+        );
+        assert_eq!(
+            bundle_from_exe(Path::new("/Applications/Foo.bar/Contents/MacOS/x")),
+            None,
+            "bundle 扩展名必须是 .app"
+        );
     }
 
     #[test]
@@ -421,6 +435,9 @@ mod tests {
         );
         assert!(is_incoming_leftover(".macEverything-incoming-4321.app"));
         assert!(!is_incoming_leftover("macEverything.app"));
+        assert!(!is_incoming_leftover(".macEverything-incoming-x"));
+        assert!(!is_incoming_leftover(".macEverything-incoming-x.app"));
+        assert!(!is_incoming_leftover(".macEverything-incoming-.app"));
         assert!(!is_incoming_leftover(
             ".macEverything-incoming-4321.app.bak"
         ));

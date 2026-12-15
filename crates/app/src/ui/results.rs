@@ -50,6 +50,8 @@ use crate::ui::font as ui_font;
 use crate::ui::icons::{self, IconCache};
 use crate::ui::menu_actions;
 use crate::ui::palette::{self, EngineStatus, Payload, QueryResult};
+use crate::ui::update_bar;
+use crate::ui::update_tokens;
 use crate::ui::window_tokens::{self, FullWindowPalette};
 use client::DaemonPaths;
 use protocol::{Gap, HitEntry};
@@ -1783,16 +1785,16 @@ fn draw_titlebar(
     let mut drag_right = gear.left();
     if let Some(version) = update_version {
         let dark = ui.visuals().dark_mode;
-        let up = crate::ui::update_tokens::palette(dark);
+        let up = update_tokens::palette(dark);
         let label = i18n::s().update_action_update_now;
         let text = i18n::format::update_available(version);
-        let text_w = crate::ui::update_bar::text_width_at(ui, &text, 12.0);
-        let action_w = crate::ui::update_bar::text_width_at(ui, label, 11.5);
-        let l = crate::ui::update_bar::title_chip_layout(bar, gear.left(), text_w, action_w);
+        let text_w = update_bar::text_width_at(ui, &text, 12.0);
+        let action_w = update_bar::text_width_at(ui, label, 11.5);
+        let l = update_bar::title_chip_layout(bar, gear.left(), text_w, action_w);
         drag_right = l.chip.left();
         ui.painter()
             .rect_filled(l.chip, egui::CornerRadius::same(6), up.banner_fill);
-        crate::ui::update_bar::draw_update_icon(ui.painter(), l.icon, up.banner_icon);
+        update_bar::draw_update_icon(ui.painter(), l.icon, up.banner_icon);
         let text_rect = egui::Rect::from_min_max(
             egui::pos2(l.text_left, l.chip.top()),
             egui::pos2(l.action.left() - 6.0, l.chip.bottom()),
@@ -1801,7 +1803,7 @@ fn draw_titlebar(
             egui::pos2(l.text_left, l.chip.center().y),
             egui::Align2::LEFT_CENTER,
             &text,
-            crate::ui::font::id(12.0),
+            ui_font::id(12.0),
             palette.file_name,
         );
         // 命中注册顺序（egui 0.37 后注册者在上层胜出）：先注册「打开」整块
@@ -1833,7 +1835,7 @@ fn draw_titlebar(
             l.action.center(),
             egui::Align2::CENTER_CENTER,
             label,
-            crate::ui::font::id(11.5),
+            ui_font::id(11.5),
             up.on_accent,
         );
         let _ = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1852,7 +1854,7 @@ fn draw_titlebar(
                 palette.title_hover_fill,
             );
         }
-        crate::ui::update_bar::draw_close_icon(
+        update_bar::draw_close_icon(
             ui.painter(),
             l.dismiss.shrink(3.0),
             crate::ui::settings_tokens::palette(dark).text_secondary,
@@ -3982,6 +3984,92 @@ mod tests {
         );
         assert!(st.take_settings_request(), "齿轮点击应置设置请求");
         assert!(!st.take_settings_request(), "消费即清,不重复开窗");
+    }
+
+    /// 标题栏更新胶囊：动作按钮置更新请求、× 置跳过请求、胶囊左侧拖拽区两者皆无。
+    #[test]
+    fn update_chip_click_sets_and_take_consumes_requests() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let screen = egui::vec2(1200.0, 800.0);
+        let bar = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(screen.x, window_tokens::TITLEBAR_H),
+        );
+        let gear_left = screen.x - window_tokens::TITLEBAR_PAD_X - window_tokens::GEAR_SIZE;
+        let mut layout = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let text = i18n::format::update_available("2.9.0");
+            let label = i18n::s().update_action_update_now;
+            let text_w = update_bar::text_width_at(ui, &text, 12.0);
+            let action_w = update_bar::text_width_at(ui, label, 11.5);
+            layout = Some(update_bar::title_chip_layout(
+                bar, gear_left, text_w, action_w,
+            ));
+        });
+        out.textures_delta.clear();
+        let layout = layout.expect("胶囊布局已计算");
+        let click = |st: &mut ResultsState, icons: &mut IconCache, pos: egui::Pos2| {
+            run_frame_with_events(&ctx, st, icons, screen, vec![]);
+            run_frame_with_events(
+                &ctx,
+                st,
+                icons,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame_with_events(
+                &ctx,
+                st,
+                icons,
+                screen,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        let fresh = || {
+            let mut st = ResultsState::new(ctx.clone(), daemon_paths_for_test());
+            st.update_banner = Some("2.9.0".into());
+            (st, IconCache::without_worker())
+        };
+
+        let (mut st, mut icons) = fresh();
+        click(&mut st, &mut icons, layout.action.center());
+        assert!(st.take_update_request(), "动作按钮点击应置更新请求");
+        assert_eq!(st.take_update_skip_request(), None);
+        assert!(!st.take_update_request(), "消费即清,不重复开窗");
+
+        let (mut st, mut icons) = fresh();
+        click(&mut st, &mut icons, layout.dismiss.center());
+        assert_eq!(
+            st.take_update_skip_request().as_deref(),
+            Some("2.9.0"),
+            "× 点击应置跳过请求"
+        );
+        assert!(!st.take_update_request());
+
+        let (mut st, mut icons) = fresh();
+        let drag = egui::pos2(layout.chip.left() - 40.0, window_tokens::TITLEBAR_H / 2.0);
+        assert!(drag.x > window_tokens::TRAFFIC_LIGHTS_RESERVE);
+        click(&mut st, &mut icons, drag);
+        assert!(!st.take_update_request(), "胶囊左侧点击不开更新窗口");
+        assert_eq!(st.take_update_skip_request(), None);
     }
 
     /// 状态栏几何(§3.6):底 = 1px 分隔线 + 28 内容;右侧缺口徽标圆角 6、
