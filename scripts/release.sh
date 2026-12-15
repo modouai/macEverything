@@ -12,9 +12,12 @@
 #   MACEEVERYTHING_NOTARY_PROFILE=my-profile bash scripts/release.sh
 #
 # 输出：
-#   release/macEverything-<version>.zip   （公证用中间产物，保留便于排查）
-#   release/macEverything-<version>.dmg   （分发产物，已签名/公证/staple）
+#   release/macEverything-<version>.zip        （分发产物，带 stapled 票据）
+#   release/macEverything-<version>.zip.sha256
+#   release/macEverything-<version>.dmg        （分发产物，已签名/公证/staple）
 #   release/macEverything-<version>.dmg.sha256
+# 末尾打印站点仓 version.json releases[0] 的清单条目
+# （version/size/sha256/url；date/notes 另行手工填写）。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -95,7 +98,16 @@ spctl --assess --type execute --verbose=4 "$APP"
 # 2b) 公证 staple 完成后重打分发 ZIP（带 stapled 票据），并出 .zip.sha256
 rm -f "$ZIP" "$ZIP.sha256"
 ditto -c -k --keepParent "$APP" "$ZIP"
-shasum -a 256 "$ZIP" | tee "$ZIP.sha256"
+(cd "$(dirname "$ZIP")" && shasum -a 256 "$(basename "$ZIP")") | tee "$ZIP.sha256"
+
+# 2c) Cloudflare Pages 单文件上限 25 MiB（ZIP 超限即失败，避免继续 DMG 公证）。
+# 超限时迁移到 R2（Pages Function + R2 binding，URL 不变），见 docs/development.md。
+PAGES_LIMIT=$((25 * 1024 * 1024))
+size="$(stat -f%z "$ZIP")"
+if (( size > PAGES_LIMIT )); then
+  echo "错误: $(basename "$ZIP") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
+  exit 1
+fi
 
 # 3) 组装 DMG（App + /Applications 链接）
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mce-dmg.XXXXXX")"
@@ -105,7 +117,7 @@ trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$STAGE/macEverything.app"
 ln -s /Applications "$STAGE/Applications"
 sync
-rm -f "$DMG"
+rm -f "$DMG" "$DMG.sha256"
 hdiutil create -volname "macEverything" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 
@@ -115,22 +127,19 @@ xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
 
-# 4b) Cloudflare Pages 单文件上限 25 MiB（DMG 与 ZIP 任一超限即失败）。
-# 超限时迁移到 R2（Pages Function + R2 binding，URL 不变），见 docs/development.md。
-PAGES_LIMIT=$((25 * 1024 * 1024))
-for artifact in "$DMG" "$ZIP"; do
-  size="$(stat -f%z "$artifact")"
-  if (( size > PAGES_LIMIT )); then
-    echo "错误: $(basename "$artifact") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
-    exit 1
-  fi
-done
+# 4b) Cloudflare Pages 单文件上限 25 MiB（DMG 超限即失败）。
+size="$(stat -f%z "$DMG")"
+if (( size > PAGES_LIMIT )); then
+  echo "错误: $(basename "$DMG") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
+  exit 1
+fi
 
 # 5) 摘要
-shasum -a 256 "$DMG" | tee "$DMG.sha256"
+(cd "$(dirname "$DMG")" && shasum -a 256 "$(basename "$DMG")") | tee "$DMG.sha256"
 
 # 清单条目（站点仓 version.json releases[0] 所需字段；更新说明另行手工填写）
 ZIP_SHA="$(awk '{print $1}' "$ZIP.sha256")"
+[[ ${#ZIP_SHA} -eq 64 ]] || { echo "错误: ZIP 校验和格式异常" >&2; exit 1; }
 ZIP_SIZE="$(stat -f%z "$ZIP")"
 echo "== 清单条目（站点仓 version.json releases[0]） =="
 cat <<EOF
