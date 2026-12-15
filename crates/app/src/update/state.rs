@@ -33,6 +33,7 @@ pub enum UpdatePhase {
 #[allow(dead_code)] // 下载/安装流程（后续任务）构造全部错误原因
 pub enum ApplyError {
     Cancelled,
+    Interrupted,
     Network,
     Timeout,
     SizeMismatch,
@@ -80,27 +81,29 @@ pub enum CloseResult {
     Hide,
     /// 下载被取消且窗口隐藏。
     Cancelled,
-    /// 校验/安装中不可关闭（调用方发 CancelClose）。
+    /// 校验/安装中不可关闭（viewport 关闭路径发 CancelClose，经下一帧
+    /// viewport pass 的 CancelClose 机制消费）。
     Refused,
 }
 
 /// 检查状态机：同一时刻至多一个在途检查或一个在途安装任务。
 #[derive(Debug)]
-#[allow(dead_code)] // 更新窗口/安装流程（后续任务）读取
 pub struct UpdateState {
     phase: UpdatePhase,
     rx: Option<Receiver<CheckOutcome>>,
     started_at: Option<Instant>,
     release: Option<AvailableRelease>,
+    #[allow(dead_code)] // 更新窗口（后续任务）消费
     skipped_version: Option<String>,
+    #[allow(dead_code)] // 更新窗口（后续任务）消费
     window_open: bool,
     eligibility: Option<Result<(), InstallBlock>>,
     job: Option<Job>,
+    #[allow(dead_code)] // 更新窗口（后续任务）消费
     next_job_id: u64,
     exit_requested: bool,
 }
 
-#[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
 impl UpdateState {
     pub fn new(skipped_version: Option<String>) -> Self {
         Self {
@@ -121,22 +124,27 @@ impl UpdateState {
         &self.phase
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn release(&self) -> Option<&AvailableRelease> {
         self.release.as_ref()
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn window_open(&self) -> bool {
         self.window_open
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn skipped_version(&self) -> Option<&str> {
         self.skipped_version.as_deref()
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn eligibility(&self) -> Option<&Result<(), InstallBlock>> {
         self.eligibility.as_ref()
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 提示条要显示的版本号：仅当 `Available` 且未被用户跳过。
     pub fn hint_version(&self) -> Option<&str> {
         match &self.phase {
@@ -149,14 +157,17 @@ impl UpdateState {
         }
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn set_skipped_version(&mut self, version: Option<String>) {
         self.skipped_version = version;
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn set_eligibility(&mut self, result: Result<(), InstallBlock>) {
         self.eligibility = Some(result);
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 当前版本已有安装包信息但还没做过资格判定。
     pub fn needs_eligibility(&self) -> bool {
         self.eligibility.is_none()
@@ -169,7 +180,11 @@ impl UpdateState {
     }
 
     pub fn begin_at(&mut self, now: Instant) -> Option<Sender<CheckOutcome>> {
-        if self.rx.is_some() || self.job.is_some() {
+        // 安装中拒绝重查：避免定时/手动检查覆盖 `Installing`，抢在进程退出之前。
+        if self.rx.is_some()
+            || self.job.is_some()
+            || matches!(self.phase, UpdatePhase::Installing { .. })
+        {
             return None;
         }
         let (tx, rx) = mpsc::channel();
@@ -252,29 +267,40 @@ impl UpdateState {
                             }
                         }
                         UpdateEventKind::Verifying => {
-                            if let Some(version) = self.current_version() {
-                                let next = UpdatePhase::Verifying { version };
-                                if next != self.phase {
-                                    self.phase = next;
-                                    changed = true;
+                            // 仅下载中可进入校验；取消后的迟到事件不得复活流程。
+                            if matches!(self.phase, UpdatePhase::Downloading { .. }) {
+                                if let Some(version) = self.current_version() {
+                                    let next = UpdatePhase::Verifying { version };
+                                    if next != self.phase {
+                                        self.phase = next;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
                         UpdateEventKind::Installing => {
-                            if let Some(version) = self.current_version() {
-                                let next = UpdatePhase::Installing { version };
-                                if next != self.phase {
-                                    self.phase = next;
-                                    changed = true;
+                            // 仅下载/校验中可进入安装；其余阶段的迟到事件忽略。
+                            if matches!(
+                                self.phase,
+                                UpdatePhase::Downloading { .. } | UpdatePhase::Verifying { .. }
+                            ) {
+                                if let Some(version) = self.current_version() {
+                                    let next = UpdatePhase::Installing { version };
+                                    if next != self.phase {
+                                        self.phase = next;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
                         UpdateEventKind::ExitRequested => {
+                            // 交换已完成，无论之前是否取消都必须退出（无条件生效）。
                             if !self.exit_requested {
                                 self.exit_requested = true;
                                 changed = true;
                             }
                             done = true;
+                            break;
                         }
                         UpdateEventKind::Failed(err) => {
                             let busy = matches!(
@@ -299,12 +325,34 @@ impl UpdateState {
                                 }
                             }
                             done = true;
+                            break;
                         }
                     },
                     Ok(_) => {} // 旧 job 的迟到事件
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
+                        // 工作线程无终态事件即退出：进行中的阶段按中断失败处理，
+                        // 避免卡死在 Downloading 或让校验/安装永久不可关。
+                        let busy = matches!(
+                            self.phase,
+                            UpdatePhase::Downloading { .. }
+                                | UpdatePhase::Verifying { .. }
+                                | UpdatePhase::Installing { .. }
+                        );
+                        if busy {
+                            let version = self.current_version().unwrap_or_default();
+                            let next = UpdatePhase::DownloadFailed {
+                                version,
+                                reason: ApplyError::Interrupted,
+                            };
+                            if next != self.phase {
+                                self.phase = next;
+                                changed = true;
+                            }
+                            log::warn!("更新工作线程异常退出(无终态事件)");
+                        }
                         done = true;
+                        break;
                     }
                 }
             }
@@ -334,16 +382,22 @@ impl UpdateState {
 
     // —— 更新窗口 ——
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn open_window(&mut self) {
         self.window_open = true;
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 隐藏窗口（「稍后提醒」/外部动作）。
     pub fn hide_window(&mut self) {
         self.window_open = false;
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 关闭窗口：下载中 = 取消并隐藏；校验/安装中 = 拒绝；其余 = 隐藏。
+    ///
+    /// 取消下载只置取消位并回到 `Available`；旧 job 保留到 worker 退出被
+    /// `tick` 回收前，期间 [`UpdateState::begin_at`] 可能短暂拒绝。
     pub fn close_window(&mut self) -> CloseResult {
         match self.phase {
             UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => CloseResult::Refused,
@@ -361,6 +415,7 @@ impl UpdateState {
 
     // —— 下载 / 安装 ——
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 开始下载并安装；只在 `Available`（带安装包）或 `DownloadFailed` 时可开始。
     pub fn begin_download(&mut self) -> Option<(u64, Sender<UpdateEvent>, Arc<AtomicBool>)> {
         let version = match &self.phase {
@@ -388,6 +443,7 @@ impl UpdateState {
         Some((id, tx, cancel))
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 取消下载：置取消位并回到 `Available`；worker 的迟到 `Failed(Cancelled)` 被忽略。
     pub fn cancel_download(&mut self) {
         if let Some(job) = &self.job {
@@ -400,6 +456,7 @@ impl UpdateState {
         }
     }
 
+    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 取走「退出以完成安装」请求（一次性）。
     pub fn take_exit_requested(&mut self) -> bool {
         std::mem::take(&mut self.exit_requested)
@@ -692,5 +749,294 @@ mod tests {
         .unwrap();
         assert!(state.tick());
         assert_eq!(state.close_window(), CloseResult::Refused, "安装中不可关");
+    }
+
+    #[test]
+    fn job_disconnect_fails_interrupted_and_cancel_disconnect_stays_available() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (_id, tx, _cancel) = state.begin_download().unwrap();
+        drop(tx);
+        assert!(state.tick());
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::DownloadFailed {
+                version: "2.9.0".into(),
+                reason: ApplyError::Interrupted
+            }
+        );
+
+        // 取消后 worker 退出：阶段已回到 Available，不改成中断失败。
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (_id, tx, _cancel) = state.begin_download().unwrap();
+        state.cancel_download();
+        drop(tx);
+        assert!(!state.tick(), "取消后断开不产生状态变化");
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Available {
+                version: "2.9.0".into()
+            }
+        );
+    }
+
+    #[test]
+    fn cancel_ignores_late_progress_and_stage_events_but_honors_exit() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (id, tx, _cancel) = state.begin_download().unwrap();
+        state.cancel_download();
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Progress {
+                received: 500,
+                total: 1000,
+            },
+        })
+        .unwrap();
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Verifying,
+        })
+        .unwrap();
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Installing,
+        })
+        .unwrap();
+        assert!(!state.tick(), "取消后的迟到进度/阶段事件被忽略");
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Available {
+                version: "2.9.0".into()
+            }
+        );
+
+        // 交换已完成后的退出请求即使阶段已取消也必须生效。
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::ExitRequested,
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.take_exit_requested());
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Available {
+                version: "2.9.0".into()
+            }
+        );
+    }
+
+    #[test]
+    fn eligibility_cache_retained_for_same_version_and_cleared_otherwise() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        assert!(state.needs_eligibility());
+        state.set_eligibility(Ok(()));
+        assert!(!state.needs_eligibility());
+        assert!(matches!(state.eligibility(), Some(Ok(()))));
+
+        // 同版本重查：保留缓存。
+        let tx = state.begin_at(Instant::now()).unwrap();
+        tx.send(CheckOutcome::Available {
+            version: "2.9.0".into(),
+            release: Some(release("2.9.0")),
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(matches!(state.eligibility(), Some(Ok(()))));
+
+        // 版本变化：清空缓存。
+        let tx = state.begin_at(Instant::now()).unwrap();
+        tx.send(CheckOutcome::Available {
+            version: "3.0.0".into(),
+            release: Some(release("3.0.0")),
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.eligibility().is_none());
+
+        // 同版本但 release 为空：清空缓存。
+        state.set_eligibility(Ok(()));
+        let tx = state.begin_at(Instant::now()).unwrap();
+        tx.send(CheckOutcome::Available {
+            version: "3.0.0".into(),
+            release: None,
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.eligibility().is_none());
+
+        // UpToDate：清空缓存。
+        state.release = Some(release("3.0.0"));
+        state.phase = UpdatePhase::Available {
+            version: "3.0.0".into(),
+        };
+        state.set_eligibility(Ok(()));
+        let tx = state.begin_at(Instant::now()).unwrap();
+        tx.send(CheckOutcome::UpToDate).unwrap();
+        assert!(state.tick());
+        assert!(state.eligibility().is_none());
+    }
+
+    #[test]
+    fn check_rejected_while_job_active_or_installing() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (id, tx, _cancel) = state.begin_download().unwrap();
+        assert!(state.begin_at(Instant::now()).is_none(), "下载中不得重查");
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Verifying,
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.begin_at(Instant::now()).is_none(), "校验中不得重查");
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Installing,
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(state.begin_at(Instant::now()).is_none(), "安装中不得重查");
+
+        // ExitRequested 后 job 已回收，仅靠 Installing 阶段本身也必须拒绝重查。
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::ExitRequested,
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert!(matches!(state.phase(), UpdatePhase::Installing { .. }));
+        assert!(
+            state.begin_at(Instant::now()).is_none(),
+            "安装中(job 已回收)不得重查"
+        );
+    }
+
+    #[test]
+    fn begin_download_rejected_outside_available_or_on_mismatch() {
+        // Idle。
+        let mut state = UpdateState::new(None);
+        assert!(state.begin_download().is_none());
+
+        // Checking。
+        state.release = Some(release("2.9.0"));
+        let _tx = state.begin_at(Instant::now()).unwrap();
+        assert!(state.begin_download().is_none());
+
+        // Available 但无安装包信息。
+        let mut state = UpdateState::new(None);
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        assert!(state.begin_download().is_none());
+
+        // 阶段版本与 release 目标版本不一致。
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.8.0".into(),
+        };
+        assert!(state.begin_download().is_none());
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Available {
+                version: "2.8.0".into()
+            }
+        );
+    }
+
+    #[test]
+    fn progress_is_clamped() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        let (id, tx, _cancel) = state.begin_download().unwrap();
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Progress {
+                received: 9000,
+                total: 1000,
+            },
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Downloading {
+                received: 1000,
+                total: 1000
+            }
+        );
+
+        tx.send(UpdateEvent {
+            job: id,
+            kind: UpdateEventKind::Progress {
+                received: 5,
+                total: 0,
+            },
+        })
+        .unwrap();
+        assert!(state.tick());
+        assert_eq!(
+            state.phase(),
+            &UpdatePhase::Downloading {
+                received: 1,
+                total: 1
+            }
+        );
+    }
+
+    #[test]
+    fn close_window_hides_in_available_and_download_failed() {
+        let mut state = UpdateState::new(None);
+        state.release = Some(release("2.9.0"));
+        state.phase = UpdatePhase::Available {
+            version: "2.9.0".into(),
+        };
+        state.open_window();
+        assert_eq!(state.close_window(), CloseResult::Hide);
+        assert!(!state.window_open());
+
+        state.phase = UpdatePhase::DownloadFailed {
+            version: "2.9.0".into(),
+            reason: ApplyError::Network,
+        };
+        state.open_window();
+        assert_eq!(state.close_window(), CloseResult::Hide);
+        assert!(!state.window_open());
+
+        // hide_window / skipped_version 访问器。
+        state.open_window();
+        assert!(state.window_open());
+        state.hide_window();
+        assert!(!state.window_open());
+        assert_eq!(state.skipped_version(), None);
+        state.set_skipped_version(Some("2.9.0".into()));
+        assert_eq!(state.skipped_version(), Some("2.9.0"));
     }
 }

@@ -180,7 +180,9 @@ pub fn tray_enabled(phase: &UpdatePhase) -> bool {
 pub fn apply_error_text(err: ApplyError) -> &'static str {
     let s = crate::i18n::s();
     match err {
+        // 用户取消正常会回到 Available；此处仅作兜底文案。
         ApplyError::Cancelled => s.update_status_failed_apply,
+        ApplyError::Interrupted => s.update_reason_interrupted,
         ApplyError::Network => s.update_reason_network,
         ApplyError::Timeout => s.update_reason_timeout,
         ApplyError::SizeMismatch
@@ -196,8 +198,8 @@ pub fn apply_error_text(err: ApplyError) -> &'static str {
 
 /// 无法应用内安装的原因文案。
 #[allow(dead_code)] // 更新窗口（后续任务）消费
-pub fn install_block_text(block: crate::update::install::InstallBlock) -> &'static str {
-    use crate::update::install::InstallBlock as B;
+pub fn install_block_text(block: install::InstallBlock) -> &'static str {
+    use install::InstallBlock as B;
     let s = crate::i18n::s();
     match block {
         B::NoBundle => s.update_block_no_bundle,
@@ -414,5 +416,79 @@ mod tests {
 
         // 标星引导的仓库地址不得误改。
         assert_eq!(STAR_URL, "https://github.com/modouai/macEverything");
+    }
+
+    #[test]
+    fn apply_and_install_block_text_cover_all_variants() {
+        use crate::i18n::{with_lang, Lang};
+        use crate::update::install::InstallBlock as B;
+
+        with_lang(Lang::ZhHans, || {
+            assert_eq!(
+                apply_error_text(ApplyError::Cancelled),
+                "更新失败，请稍后重试"
+            );
+            assert_eq!(
+                apply_error_text(ApplyError::Interrupted),
+                "更新中断，请重试"
+            );
+            assert_eq!(
+                apply_error_text(ApplyError::Network),
+                "下载失败，请检查网络后重试"
+            );
+            assert_eq!(
+                apply_error_text(ApplyError::Timeout),
+                "下载超时，请检查网络后重试"
+            );
+            assert_eq!(apply_error_text(ApplyError::SizeMismatch), "安装包校验失败");
+            assert_eq!(apply_error_text(ApplyError::HashMismatch), "安装包校验失败");
+            assert_eq!(apply_error_text(ApplyError::Extract), "安装包校验失败");
+            assert_eq!(apply_error_text(ApplyError::Other), "安装包校验失败");
+            assert_eq!(
+                apply_error_text(ApplyError::Signature),
+                "安装包签名校验失败"
+            );
+            assert_eq!(
+                apply_error_text(ApplyError::VersionMismatch),
+                "安装包版本不符"
+            );
+            assert_eq!(apply_error_text(ApplyError::Stage), "安装失败，请稍后重试");
+            assert_eq!(apply_error_text(ApplyError::Helper), "安装失败，请稍后重试");
+            assert_eq!(apply_error_text(ApplyError::Swap), "安装失败，请稍后重试");
+            assert_eq!(
+                apply_error_text(ApplyError::StopDaemon),
+                "无法停止引擎，请稍后重试"
+            );
+
+            assert_eq!(
+                install_block_text(B::NoBundle),
+                "当前不是应用包形态，无法自动更新。请前往官网下载安装包。"
+            );
+            assert_eq!(
+                install_block_text(B::Translocated),
+                "macEverything 正在从隔离位置运行，请前往官网下载安装包。"
+            );
+            assert_eq!(
+                install_block_text(B::RemovableVolume),
+                "macEverything 正在从磁盘映像或外置卷运行，请先移到「应用程序」文件夹。"
+            );
+            assert_eq!(
+                install_block_text(B::ReadOnlyVolume),
+                "当前卷为只读，无法自动更新。请前往官网下载安装包。"
+            );
+            assert_eq!(
+                install_block_text(B::NotWritable),
+                "当前安装位置不可写，请前往官网下载安装包。"
+            );
+            assert_eq!(
+                install_block_text(B::AdHocSigned),
+                "开发构建不支持应用内更新。"
+            );
+            assert_eq!(
+                install_block_text(B::NoAtomicSwap),
+                "当前文件系统不支持自动更新，请前往官网下载安装包。"
+            );
+            assert_eq!(install_block_text(B::NotEnoughSpace), "磁盘空间不足");
+        });
     }
 }

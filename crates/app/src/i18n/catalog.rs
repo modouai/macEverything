@@ -139,6 +139,7 @@ catalog! {
     update_reason_space: "磁盘空间不足" / "Not enough disk space.",
     update_reason_stop_daemon: "无法停止引擎，请稍后重试" / "Couldn't stop the index engine. Try again later.",
     update_reason_install: "安装失败，请稍后重试" / "Couldn't install the update. Try again later.",
+    update_reason_interrupted: "更新中断，请重试" / "Update interrupted. Try again.",
     update_block_no_bundle: "当前不是应用包形态，无法自动更新。请前往官网下载安装包。" / "Auto-update is unavailable in this build. Download the installer from the website.",
     update_block_translocated: "macEverything 正在从隔离位置运行，请前往官网下载安装包。" / "macEverything is running from an isolated location. Download the installer from the website.",
     update_block_removable: "macEverything 正在从磁盘映像或外置卷运行，请先移到「应用程序」文件夹。" / "macEverything is running from a disk image or external volume. Move it to Applications first.",
