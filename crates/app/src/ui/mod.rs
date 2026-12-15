@@ -581,24 +581,44 @@ pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
     }
 }
 
+/// 资格判定是否在途（并发 `open_update_window` 调用去重；worker 退出/panic 由 guard 复位）。
+static ELIGIBILITY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 资格判定 worker 退出（含 panic）时复位在途标志。
+struct EligibilityRunningGuard;
+
+impl Drop for EligibilityRunningGuard {
+    fn drop(&mut self) {
+        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 资格判定工作线程：只对已发现且带安装包的版本执行一次。
 #[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
-    let (needs, size) = {
+    let (size, version) = {
         let s = lock_shared(shared);
-        let needs = s.update.needs_eligibility();
-        let size = s.update.release().map(|r| r.target.size).unwrap_or(0);
-        (needs, size)
+        if !s.update.needs_eligibility() {
+            return;
+        }
+        let Some(release) = s.update.release() else {
+            return;
+        };
+        (release.target.size, release.target.version.clone())
     };
-    if !needs {
+    if ELIGIBILITY_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     let shared_worker = Arc::clone(shared);
-    let ctx = ctx.clone();
+    let ctx_worker = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("update-eligibility".to_owned())
         .spawn(move || {
-            let _repaint = RepaintOnDrop(ctx.clone());
+            let _running = EligibilityRunningGuard;
+            let _repaint = RepaintOnDrop(ctx_worker.clone());
             let result = match platform::current_bundle_path() {
                 None => Err(update::install::InstallBlock::NoBundle),
                 Some(bundle) => {
@@ -608,15 +628,17 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
             };
             {
                 let mut s = lock_shared(&shared_worker);
-                s.update.set_eligibility(result);
+                // 丢弃针对旧版本的迟到结果（检查可能已切换到更新的版本）。
+                if s.update.release().map(|r| r.target.version.as_str()) == Some(version.as_str()) {
+                    s.update.set_eligibility(result);
+                }
             }
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx_worker.request_repaint_of(egui::ViewportId::ROOT);
         });
     if let Err(err) = spawned {
         log::warn!("资格判定线程启动失败: {err}");
-        lock_shared(shared)
-            .update
-            .set_eligibility(Err(update::install::InstallBlock::NoBundle));
+        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -657,7 +679,13 @@ fn prepare_install_job(
             log::warn!("开始更新:缺少安装包信息,忽略");
             return None;
         };
-        let (id, tx, cancel) = s.update.begin_download()?;
+        let (id, tx, cancel) = match s.update.begin_download() {
+            Some(job) => job,
+            None => {
+                log::info!("开始更新:当前状态不可开始下载,忽略");
+                return None;
+            }
+        };
         (release, id, tx, cancel, s.settings.data_dir.clone())
     };
     let Some(bundle) = platform::current_bundle_path() else {
