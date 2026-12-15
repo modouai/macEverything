@@ -24,7 +24,7 @@ pub mod state {
 }
 
 /// 运行时数据目录下的固定路径族(socket / 索引 / 配置 / 日志)。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DaemonPaths {
     pub data_dir: PathBuf,
 }

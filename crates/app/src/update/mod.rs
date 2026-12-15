@@ -7,6 +7,7 @@
 pub mod install;
 pub mod manifest;
 pub mod state;
+pub mod worker;
 
 #[allow(unused_imports)] // 下载/安装流程（后续任务）消费这些类型
 pub use state::{ApplyError, UpdateEvent, UpdateEventKind, UpdatePhase, UpdateState, WATCHDOG};
