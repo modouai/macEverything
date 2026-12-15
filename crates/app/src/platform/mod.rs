@@ -1138,6 +1138,37 @@ pub fn extract_zip(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), 
     }
 }
 
+/// 派生安装 helper（位置参数见 `update::install::helper_argv`）。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn spawn_install_helper(
+    argv: &[std::ffi::OsString],
+    log: &std::path::Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::spawn_install_helper(argv, log)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (argv, log);
+        Err("非 macOS:helper 不可用".to_owned())
+    }
+}
+
+/// 原子交换两个同卷路径。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn atomic_swap_paths(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::atomic_swap(a, b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b);
+        Err("非 macOS:原子交换不可用".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

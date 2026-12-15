@@ -158,6 +158,42 @@ pub fn helper_argv(
     ])
 }
 
+/// 启动清理：清空更新缓存目录内容，并删除安装目录里遗留的 incoming 目录。
+/// 失败只留痕（非关键路径）。
+#[allow(dead_code)] // 启动接线（后续任务）消费
+pub fn cleanup_leftovers(updates_dir: &Path, target_bundle: Option<&Path>) {
+    if let Ok(entries) = std::fs::read_dir(updates_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(err) = res {
+                log::warn!("清理更新缓存失败({}): {err}", path.display());
+            }
+        }
+    }
+    if let Some(bundle) = target_bundle {
+        if let Some(dir) = bundle.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(name) = name.to_str() {
+                        if is_incoming_leftover(name) {
+                            let path = entry.path();
+                            if let Err(err) = std::fs::remove_dir_all(&path) {
+                                log::warn!("清理遗留 incoming 失败({}): {err}", path.display());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 真实文件系统实现（std + libc）。
 #[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub struct SystemFs;
@@ -442,5 +478,32 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("open -g \"$3\""), "launch target");
         assert!(HELPER_SCRIPT.contains("rm -rf \"$2\""), "remove old bundle");
         assert!(helper_argv(1, Path::new("a\0b"), Path::new("/x"), Path::new("/y")).is_err());
+    }
+
+    #[test]
+    fn cleanup_leftovers_removes_updates_cache_and_incoming_dirs() {
+        let root = std::env::temp_dir().join(format!("mce-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let updates = root.join("updates");
+        std::fs::create_dir_all(updates.join("2.9.0")).unwrap();
+        std::fs::write(updates.join("2.9.0/install.log"), b"x").unwrap();
+        let install_dir = root.join("Applications");
+        std::fs::create_dir_all(install_dir.join(".macEverything-incoming-999.app/Contents"))
+            .unwrap();
+        std::fs::create_dir_all(install_dir.join("macEverything.app")).unwrap();
+
+        cleanup_leftovers(&updates, Some(&install_dir.join("macEverything.app")));
+
+        assert!(!updates.join("2.9.0").exists(), "缓存目录内容被清理");
+        assert!(updates.exists(), "缓存根目录保留");
+        assert!(
+            !install_dir.join(".macEverything-incoming-999.app").exists(),
+            "遗留 incoming 被清理"
+        );
+        assert!(
+            install_dir.join("macEverything.app").exists(),
+            "目标包不受影响"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -494,6 +494,62 @@ pub fn is_developer_id_signed_self() -> bool {
         .is_some_and(|team| !team.to_string().is_empty())
 }
 
+/// 派生 helper（`/bin/sh -c <脚本> ...`，独立进程组、脱离终端），输出重定向到 `log`。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log)
+        .map_err(|err| format!("打开安装日志失败: {err}"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|err| format!("复制安装日志句柄失败: {err}"))?;
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err))
+        .process_group(0);
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("派生 helper 失败: {err}"))?;
+    // 不等待：helper 在 App 退出后继续运行并由 init 收养。
+    drop(child);
+    Ok(())
+}
+
+/// 原子交换两个同卷路径（`renameatx_np(RENAME_SWAP)`）：任何时刻两者都存在。
+#[allow(dead_code)] // 安装流程（后续任务）消费
+pub fn atomic_swap(a: &Path, b: &Path) -> Result<(), String> {
+    let astr = std::ffi::CString::new(a.as_os_str().as_encoded_bytes())
+        .map_err(|_| "incoming 路径含 NUL".to_owned())?;
+    let bstr = std::ffi::CString::new(b.as_os_str().as_encoded_bytes())
+        .map_err(|_| "target 路径含 NUL".to_owned())?;
+    // SAFETY: 两个 CString 均 NUL 结尾且生命周期覆盖调用；AT_FDCWD 表示相对当前目录。
+    let rc = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            astr.as_ptr(),
+            libc::AT_FDCWD,
+            bstr.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "renameatx_np 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +584,58 @@ mod tests {
         assert!(parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
+    }
+
+    #[test]
+    fn atomic_swap_exchanges_two_dirs() {
+        let dir = TempDir::new("atomic-swap");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("marker"), b"a").unwrap();
+        std::fs::write(b.join("marker"), b"b").unwrap();
+
+        atomic_swap(&a, &b).unwrap();
+
+        assert_eq!(std::fs::read(a.join("marker")).unwrap(), b"b");
+        assert_eq!(std::fs::read(b.join("marker")).unwrap(), b"a");
+
+        let missing = dir.path().join("missing");
+        assert!(atomic_swap(&a, &missing).is_err(), "对端路径不存在应报错");
+    }
+
+    #[test]
+    fn spawn_install_helper_runs_and_logs() {
+        use std::ffi::OsString;
+        let dir = TempDir::new("spawn-helper");
+        let marker = dir.path().join("marker");
+        let log_path = dir.path().join("nested/install.log");
+        let argv = vec![
+            OsString::from("-c"),
+            OsString::from("echo helper-ran > \"$1\""),
+            OsString::from("sh"),
+            marker.as_os_str().to_os_string(),
+        ];
+
+        spawn_install_helper(&argv, &log_path).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut content = String::new();
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if text.contains("helper-ran") {
+                    content = text;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            content.contains("helper-ran"),
+            "helper 应写出标记文件，实得 {content:?}"
+        );
+        assert!(log_path.exists(), "日志文件应存在");
     }
 
     #[test]
