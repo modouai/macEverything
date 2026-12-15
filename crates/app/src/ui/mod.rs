@@ -445,8 +445,10 @@ fn handle_root_close_shortcut(ctx: &egui::Context) -> bool {
         crate::platform::quick_look_dismiss();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         platform::schedule_surface_shrink();
-        // 图标互查:设置窗口仍可见则保留(图标跟随「任一主窗口可见」)
-        if platform::settings_visible() != Some(true) {
+        // 图标互查:设置/更新窗口仍可见则保留(图标跟随「任一主窗口可见」)
+        if platform::settings_visible() != Some(true)
+            && platform::update_window_visible() != Some(true)
+        {
             platform::set_dock_icon(false);
         }
         true
@@ -518,6 +520,14 @@ fn open_update_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
         s.update.open_window();
         (was_open, !was_open)
     };
+    if !was_open {
+        // 外观探测是原生调用:在共享锁外完成(锁纪律)，与设置窗同款；
+        // 隐藏期可能切过外观，开窗即补查。
+        let detected = theme::current_theme();
+        lock_shared(shared).theme.check_now_with(ctx, detected);
+    }
+    // Dock 图标跟随「任一主窗口可见」。
+    platform::set_dock_icon(true);
     spawn_update_eligibility(shared, ctx);
     if let Err(err) = platform::show_update_window(center) {
         log::warn!("更新窗口原生定位/置前失败,退回 egui 命令:{err}");
@@ -546,6 +556,9 @@ struct RepaintOnDrop(egui::Context);
 impl Drop for RepaintOnDrop {
     fn drop(&mut self) {
         self.0.request_repaint_of(egui::ViewportId::ROOT);
+        // 工作线程退出同时唤醒更新窗口（下载/校验/安装结果需立即反映到窗口；
+        // 窗口隐藏时其绘制入口有可见性早退，不破全隐零帧红线）。
+        self.0.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -595,7 +608,7 @@ pub(crate) fn update_updates_dir() -> std::path::PathBuf {
 #[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, version: &str) {
     log::info!("跳过版本 v{version}");
-    let (data_dir, file, settings_open) = {
+    let (data_dir, file, settings_open, update_open) = {
         let mut s = lock_shared(shared);
         s.update.set_skipped_version(Some(version.to_owned()));
         s.settings.file.skipped_version = Some(version.to_owned());
@@ -603,6 +616,7 @@ pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
             s.settings.data_dir.clone(),
             s.settings.file.clone(),
             s.settings.open,
+            s.update.window_open(),
         )
     };
     if let Err(err) = crate::settings::save(&data_dir, &file) {
@@ -612,6 +626,9 @@ pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
     ctx.request_repaint_of(palette_viewport_id());
     if settings_open {
         ctx.request_repaint_of(settings::viewport_id());
+    }
+    if update_open {
+        ctx.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -668,11 +685,13 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
                 }
             }
             ctx_worker.request_repaint_of(egui::ViewportId::ROOT);
+            ctx_worker.request_repaint_of(update_window::viewport_id());
         });
     if let Err(err) = spawned {
         log::warn!("资格判定线程启动失败: {err}");
         ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -680,9 +699,13 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
 #[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let Some((job, id, tx, cancel)) = prepare_install_job(shared) else {
+        // 组装失败（状态已回滚/未变更）：仍唤醒更新窗口与根帧刷回当前态。
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
         return;
     };
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(update_window::viewport_id());
     let ctx_worker = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("update-install".to_owned())
@@ -694,6 +717,7 @@ pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Con
         log::warn!("更新安装线程启动失败: {err}");
         lock_shared(shared).update.cancel_download();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -2171,16 +2195,31 @@ impl eframe::App for App {
         self.drain_navigate_results(ctx);
         self.drain_panel_events(ctx);
 
-        // 发现新版本：非阻塞收结果/看门狗；变化时唤醒设置页；托盘条目每帧同步。
-        let (phase, changed, settings_open) = {
+        // 发现新版本：非阻塞收结果/看门狗；变化时唤醒设置页/更新窗口；托盘条目每帧同步。
+        let (phase, changed, settings_open, update_open) = {
             let mut s = self.shared();
             let changed = s.update.tick();
-            (s.update.phase().clone(), changed, s.settings.open)
+            (
+                s.update.phase().clone(),
+                changed,
+                s.settings.open,
+                s.update.window_open(),
+            )
         };
+        if matches!(phase, UpdatePhase::Downloading { .. }) {
+            // 下载期 100ms 轮询：tick 收进度事件并唤醒更新窗口重绘。仅活跃下载期
+            // 排帧，其余（含全隐藏期）仍保持零帧红线。
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if changed {
             log::info!("更新状态: {phase:?}");
             if settings_open {
                 ctx.request_repaint_of(settings::viewport_id());
+            }
+            if update_open {
+                ctx.request_repaint_of(update_window::viewport_id());
+                // 新版本发现/切换后补资格判定（已在途/已判定时内部去重）。
+                spawn_update_eligibility(&self.shared, ctx);
             }
         }
         if let Some(tray) = &mut self.tray {
@@ -2337,8 +2376,10 @@ impl eframe::App for App {
                 platform::quick_look_dismiss();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 platform::schedule_surface_shrink();
-                // 图标互查:设置窗口仍可见则保留
-                if platform::settings_visible() != Some(true) {
+                // 图标互查:设置/更新窗口仍可见则保留
+                if platform::settings_visible() != Some(true)
+                    && platform::update_window_visible() != Some(true)
+                {
                     platform::set_dock_icon(false);
                 }
             }

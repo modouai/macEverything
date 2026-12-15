@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -12,22 +13,40 @@ use crate::i18n;
 use crate::platform;
 use crate::ui::font as ui_font;
 use crate::ui::settings_tokens::{self as st, SettingsPalette};
+use crate::ui::theme;
 use crate::ui::update_tokens::{self, UpdatePalette};
 use crate::update::state::CloseResult;
 use crate::update::{self, UpdatePhase};
 
-use super::{apply_skip_version, lock_shared, spawn_update_download, Shared};
+use super::{apply_skip_version, idle, lock_shared, spawn_update_download, Shared};
 
 pub const UPDATE_W: f32 = 520.0;
 pub const UPDATE_H: f32 = 500.0;
 const PAD_X: f32 = 24.0;
+const HEADER_H: f32 = 56.0 + 14.0;
 const NOTES_MAX_H: f32 = 260.0;
-const TRAFFIC_RESERVE: f32 = 80.0;
+const NOTES_PAD_X: f32 = 16.0;
+const NOTES_PAD_Y: f32 = 14.0;
+const NOTES_GAP: f32 = 12.0;
+const NOTES_CARD_RADIUS: u8 = 10;
+const LINK_H: f32 = 18.0;
+const LINK_GAP: f32 = 12.0;
+const STATE_GAP: f32 = 8.0;
+const STATUS_LINE_H: f32 = 18.0;
+const PROGRESS_BAR_H: f32 = 6.0;
+const PROGRESS_META_GAP: f32 = 8.0;
+const PROGRESS_BLOCK_H: f32 = PROGRESS_BAR_H + PROGRESS_META_GAP + STATUS_LINE_H;
+const WARN_PAD_X: f32 = 10.0;
+const WARN_PAD_Y: f32 = 7.0;
 const BUTTON_H: f32 = 28.0;
 const BUTTON_PAD_X: f32 = 12.0;
 const BUTTON_GAP: f32 = 8.0;
 /// 左侧幽灵按钮左缘相对 body 左缘的外伸量（按钮内再垫内边距，文字落在 body 内）。
 const GHOST_LEFT_INSET: f32 = 6.0;
+/// 说明条目标签底板水平/垂直内边距与标签-文本间距。
+const TAG_PAD_X: i8 = 6;
+const TAG_PAD_Y: i8 = 1;
+const TAG_GAP: f32 = 2.0;
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("update-window")
@@ -59,26 +78,39 @@ enum WindowAction {
     OpenChangelog,
 }
 
-thread_local! {
-    static ICON_TEX: RefCell<Option<(String, egui::TextureHandle)>> = const { RefCell::new(None) };
+enum IconCache {
+    Uninit,
+    /// 取 bundle 路径/图标失败：负缓存，避免每帧重试 NSWorkspace。
+    Missing,
+    Ready(egui::TextureHandle),
 }
 
-/// 取应用图标纹理（按 bundle 路径缓存；取不到返回 None，调用方画占位块）。
+thread_local! {
+    static ICON_TEX: RefCell<IconCache> = const { RefCell::new(IconCache::Uninit) };
+}
+
+/// 取应用图标纹理（一次性探测并缓存成功/失败结果；失败返回 None，调用方画占位块）。
 fn app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let bundle = platform::current_bundle_path()?;
-    let key = bundle.to_string_lossy().into_owned();
-    if let Some((cached_key, tex)) = ICON_TEX.with(|c| c.borrow().clone()) {
-        if cached_key == key {
-            return Some(tex);
-        }
+    let cached = ICON_TEX.with(|c| match &*c.borrow() {
+        IconCache::Ready(tex) => Some(Some(tex.clone())),
+        IconCache::Missing => Some(None),
+        IconCache::Uninit => None,
+    });
+    if let Some(hit) = cached {
+        return hit;
     }
-    let rgba = platform::app_icon_rgba(&key)?;
-    if rgba.len() != 64 * 64 * 4 {
+    let rgba = platform::current_bundle_path().and_then(|bundle| {
+        let key = bundle.to_string_lossy().into_owned();
+        let rgba = platform::app_icon_rgba(&key)?;
+        (rgba.len() == 64 * 64 * 4).then_some(rgba)
+    });
+    let Some(rgba) = rgba else {
+        ICON_TEX.with(|c| *c.borrow_mut() = IconCache::Missing);
         return None;
-    }
+    };
     let image = egui::ColorImage::from_rgba_premultiplied([64, 64], &rgba);
     let tex = ctx.load_texture("update-app-icon", image, egui::TextureOptions::LINEAR);
-    ICON_TEX.with(|c| *c.borrow_mut() = Some((key, tex.clone())));
+    ICON_TEX.with(|c| *c.borrow_mut() = IconCache::Ready(tex.clone()));
     Some(tex)
 }
 
@@ -91,6 +123,107 @@ fn text_width(ui: &egui::Ui, text: &str, base: f32) -> f32 {
         )
         .size()
         .x
+}
+
+fn line_height(ui: &egui::Ui, base: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            "Ag".to_owned(),
+            ui_font::id(base),
+            egui::Color32::PLACEHOLDER,
+        )
+        .size()
+        .y
+}
+
+/// 说明卡内容的自然高度（不含卡片上下内边距；全部用 painter 按卡片内宽实测换行）。
+fn measure_notes_height(ui: &egui::Ui, newer: &[update::Release], en: bool, inner_w: f32) -> f32 {
+    let line13 = line_height(ui, 13.0);
+    let line11 = line_height(ui, 11.0);
+    let mut h = 0.0_f32;
+    for (gi, rel) in newer.iter().enumerate() {
+        if gi > 0 {
+            h += 8.0 + 1.0 + 9.0; // 分隔线上下留白 + 1px 线
+        }
+        h += line13 + 4.0; // 版本行 + 间距
+        for item in rel.notes.for_lang(en) {
+            let (tag_w, tag_h) = match update::note_tag_text(item.tag) {
+                Some(tag) => (
+                    text_width(ui, tag, 11.0) + f32::from(TAG_PAD_X) * 2.0,
+                    line11 + f32::from(TAG_PAD_Y) * 2.0,
+                ),
+                None => (0.0, 0.0),
+            };
+            let gap = if tag_w > 0.0 { TAG_GAP } else { 0.0 };
+            let wrap_w = (inner_w - tag_w - gap).max(1.0);
+            let text_h = ui
+                .painter()
+                .layout(
+                    item.text.clone(),
+                    ui_font::id(13.0),
+                    egui::Color32::PLACEHOLDER,
+                    wrap_w,
+                )
+                .size()
+                .y;
+            h += tag_h.max(text_h) + 4.0;
+        }
+    }
+    h
+}
+
+/// 垂直布局几何（纯计算，单测钉住无重叠）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerticalLayout {
+    /// 更新说明卡矩形（None = 无说明条目）。
+    notes: Option<egui::Rect>,
+    /// 更新日志链接行矩形。
+    link: egui::Rect,
+    /// 底部状态块（None = 无状态块）。
+    state: Option<egui::Rect>,
+    /// 按钮行顶部 y。
+    buttons_y: f32,
+}
+
+/// 从底向上排：按钮行（28）→ 间距 8 → 状态块（高 `state_h`）→ 间距 12 → 链接行（18）
+/// → 间距 12 → 说明卡（自然高度 + 上下内边距，clamp 到剩余空间与 `NOTES_MAX_H`）。
+fn layout_vertical(
+    body: egui::Rect,
+    header_h: f32,
+    notes_natural_h: Option<f32>,
+    state_h: f32,
+) -> VerticalLayout {
+    let buttons_y = body.bottom() - BUTTON_H;
+    let state = (state_h > 0.0).then(|| {
+        let bottom = buttons_y - STATE_GAP;
+        egui::Rect::from_min_max(
+            egui::pos2(body.left(), bottom - state_h),
+            egui::pos2(body.right(), bottom),
+        )
+    });
+    let bottom_top = state.map_or(buttons_y, |r| r.top());
+    let link_bottom = bottom_top - LINK_GAP;
+    let link = egui::Rect::from_min_size(
+        egui::pos2(body.left(), link_bottom - LINK_H),
+        egui::vec2(body.width(), LINK_H),
+    );
+    let notes = notes_natural_h.map(|natural| {
+        let top = body.top() + header_h;
+        let remaining = (link.top() - NOTES_GAP - top).max(0.0);
+        let max_h = remaining.min(NOTES_MAX_H);
+        let h = (natural + NOTES_PAD_Y * 2.0).min(max_h).max(0.0);
+        egui::Rect::from_min_size(egui::pos2(body.left(), top), egui::vec2(body.width(), h))
+    });
+    VerticalLayout {
+        notes,
+        link,
+        state,
+        buttons_y,
+    }
+}
+
+fn notes_inner_height(card: egui::Rect) -> f32 {
+    (card.height() - NOTES_PAD_Y * 2.0).max(0.0)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -226,6 +359,15 @@ fn place_button(
     }
 }
 
+/// 按 `draw_buttons` 的调用顺序计算整行按钮矩形（与 `place_button` 同一排版规则）。
+fn button_rects(body: egui::Rect, y_buttons: f32, widths: &[(f32, bool)]) -> Vec<egui::Rect> {
+    let mut x_right = body.right();
+    widths
+        .iter()
+        .map(|(w, left)| place_button(body, y_buttons, *w, *left, &mut x_right))
+        .collect()
+}
+
 /// 视口 pass：绘制窗口并在锁外落地动作。
 pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     let ctx = ui.ctx().clone();
@@ -233,6 +375,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     if platform::update_window_visible() == Some(false) {
         return;
     }
+    idle::note_viewport_activity(&ctx);
 
     // 关闭请求（红点 / ⌘W / Esc）：下载中=取消并隐藏；校验/安装中=拒绝；其余=隐藏。
     let cmd_w = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
@@ -262,8 +405,10 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         ui.max_rect().min,
         egui::vec2(ui.max_rect().width(), st::TITLEBAR_H),
     );
-    let drag_rect =
-        egui::Rect::from_min_max(egui::pos2(bar.left() + TRAFFIC_RESERVE, bar.top()), bar.max);
+    let drag_rect = egui::Rect::from_min_max(
+        egui::pos2(bar.left() + st::TRAFFIC_LIGHTS_RESERVE, bar.top()),
+        bar.max,
+    );
     let drag = ui.interact(
         drag_rect,
         ui.scope_id().with("update-titlebar-drag"),
@@ -280,9 +425,11 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         pal.text_primary,
     );
 
-    // 快照（锁内复制，绘制与动作落地都在锁外）。
+    // 快照（锁内复制，绘制与动作落地都在锁外）；同时节流跟随系统主题。
+    let now = Instant::now();
     let (phase, release, eligibility, open) = {
-        let s = lock_shared(shared);
+        let mut s = lock_shared(shared);
+        let _ = s.theme.maybe_apply(&ctx, now);
         (
             s.update.phase().clone(),
             s.update.release().cloned(),
@@ -293,12 +440,13 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     if !open {
         return;
     }
+    // 可见期主题节流探帧（隐藏守卫在上方早退，不破全隐零帧红线）。
+    ctx.request_repaint_after(theme::CHECK_INTERVAL);
 
     let body = egui::Rect::from_min_max(
         egui::pos2(ui.max_rect().left() + PAD_X, bar.bottom() + 4.0),
         egui::pos2(ui.max_rect().right() - PAD_X, ui.max_rect().bottom() - 20.0),
     );
-    let mut y = body.top();
     let version = match &phase {
         UpdatePhase::Available { version }
         | UpdatePhase::Verifying { version }
@@ -311,7 +459,8 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     };
 
     // 头部：应用图标 56×56 + 标题 + 副标题
-    let icon_rect = egui::Rect::from_min_size(egui::pos2(body.left(), y), egui::vec2(56.0, 56.0));
+    let icon_rect =
+        egui::Rect::from_min_size(egui::pos2(body.left(), body.top()), egui::vec2(56.0, 56.0));
     if let Some(tex) = app_icon_texture(&ctx) {
         ui.painter().image(
             tex.id(),
@@ -323,124 +472,168 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         ui.painter()
             .rect_filled(icon_rect, egui::CornerRadius::same(12), up.accent);
     }
-    let title = i18n::format::update_available(&version);
-    let meta = release
-        .as_ref()
-        .map(|r| i18n::format::release_meta(&r.target.date, r.target.size))
-        .unwrap_or_default();
-    ui.painter().text(
-        egui::pos2(icon_rect.right() + 14.0, y + 18.0),
-        egui::Align2::LEFT_CENTER,
-        &title,
-        ui_font::id(17.0),
-        pal.text_primary,
-    );
-    ui.painter().text(
-        egui::pos2(icon_rect.right() + 14.0, y + 38.0),
-        egui::Align2::LEFT_CENTER,
-        &meta,
-        ui_font::id(12.0),
-        pal.text_secondary,
-    );
-    y += 56.0 + 14.0;
+    if !version.is_empty() {
+        let title = i18n::format::update_available(&version);
+        ui.painter().text(
+            egui::pos2(icon_rect.right() + 14.0, body.top() + 18.0),
+            egui::Align2::LEFT_CENTER,
+            &title,
+            ui_font::id(17.0),
+            pal.text_primary,
+        );
+    }
+    if let Some(rel) = release.as_ref() {
+        let meta = i18n::format::release_meta(&rel.target.date, rel.target.size);
+        if !meta.is_empty() {
+            ui.painter().text(
+                egui::pos2(icon_rect.right() + 14.0, body.top() + 38.0),
+                egui::Align2::LEFT_CENTER,
+                &meta,
+                ui_font::id(12.0),
+                pal.text_secondary,
+            );
+        }
+    }
 
-    // 更新说明卡（高自适应，上限 260，超出滚动）
+    // 垂直度量与布局：从底向上排，说明卡吃剩余空间（≤ NOTES_MAX_H，超出滚动）。
     let newer = release.as_ref().map(|r| r.newer.as_slice()).unwrap_or(&[]);
-    if !newer.is_empty() {
-        let card_rect = egui::Rect::from_min_size(
-            egui::pos2(body.left(), y),
-            egui::vec2(body.width(), NOTES_MAX_H),
-        );
-        ui.painter()
-            .rect_filled(card_rect, egui::CornerRadius::same(10), pal.card_fill);
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(card_rect.shrink2(egui::vec2(16.0, 14.0)))
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-        child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        egui::ScrollArea::vertical()
-            .id_salt("update-notes")
-            .max_height(NOTES_MAX_H - 28.0)
-            .show(&mut child, |ui| {
-                for (gi, rel) in newer.iter().enumerate() {
-                    if gi > 0 {
-                        ui.add_space(8.0);
-                        let r = ui.available_rect_before_wrap();
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
-                            egui::CornerRadius::ZERO,
-                            pal.divider,
-                        );
-                        ui.add_space(9.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("v{}", rel.version))
-                                .font(ui_font::id(13.0))
-                                .color(pal.text_primary)
-                                .strong(),
-                        );
-                        if !rel.date.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&rel.date)
-                                    .font(ui_font::id(11.5))
-                                    .color(pal.text_secondary),
-                            );
+    let en = matches!(i18n::lang(), i18n::Lang::En);
+    let blocked = match &eligibility {
+        Some(Err(block)) => Some(*block),
+        _ => None,
+    };
+    let pending = eligibility.is_none() && release.is_some();
+    let notes_natural = (!newer.is_empty())
+        .then(|| measure_notes_height(ui, newer, en, body.width() - NOTES_PAD_X * 2.0));
+    let warn = if pending {
+        None
+    } else {
+        blocked.map(|block| {
+            let notice = update::install_block_text(block);
+            ui.painter().layout(
+                notice.to_owned(),
+                ui_font::id(12.0),
+                up.warn_text,
+                body.width() - WARN_PAD_X * 2.0,
+            )
+        })
+    };
+    let state_h = match &phase {
+        UpdatePhase::Downloading { .. } => PROGRESS_BLOCK_H,
+        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => STATUS_LINE_H,
+        UpdatePhase::DownloadFailed { .. } => STATUS_LINE_H,
+        _ => warn.as_ref().map_or(0.0, |g| g.size().y + WARN_PAD_Y * 2.0),
+    };
+    let layout = layout_vertical(body, HEADER_H, notes_natural, state_h);
+
+    // 更新说明卡（高度自适应内容，clamp 到剩余空间与上限 260，超出滚动）
+    if let Some(card) = layout.notes {
+        if card.height() > 0.0 {
+            ui.painter().rect_filled(
+                card,
+                egui::CornerRadius::same(NOTES_CARD_RADIUS),
+                pal.card_fill,
+            );
+            let inner_h = notes_inner_height(card);
+            if inner_h > 0.0 {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(card.shrink2(egui::vec2(NOTES_PAD_X, NOTES_PAD_Y)))
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("update-notes")
+                    .max_height(inner_h)
+                    .show(&mut child, |ui| {
+                        for (gi, rel) in newer.iter().enumerate() {
+                            if gi > 0 {
+                                ui.add_space(8.0);
+                                let r = ui.available_rect_before_wrap();
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
+                                    egui::CornerRadius::ZERO,
+                                    pal.divider,
+                                );
+                                ui.add_space(9.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("v{}", rel.version))
+                                        .font(ui_font::id(13.0))
+                                        .color(pal.text_primary)
+                                        .strong(),
+                                );
+                                if !rel.date.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&rel.date)
+                                            .font(ui_font::id(11.5))
+                                            .color(pal.text_secondary),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            for item in rel.notes.for_lang(en) {
+                                ui.horizontal_top(|ui| {
+                                    if let Some(tag) = update::note_tag_text(item.tag) {
+                                        let (bg, fg) = match item.tag {
+                                            update::NoteTag::New => {
+                                                (up.tag_new_fill, up.tag_new_text)
+                                            }
+                                            update::NoteTag::Improve => {
+                                                (up.tag_improve_fill, up.tag_improve_text)
+                                            }
+                                            update::NoteTag::Fix => {
+                                                (up.tag_fix_fill, up.tag_fix_text)
+                                            }
+                                            update::NoteTag::Other => {
+                                                (up.tag_fix_fill, up.tag_fix_text)
+                                            }
+                                        };
+                                        egui::Frame::NONE
+                                            .fill(bg)
+                                            .corner_radius(egui::CornerRadius::same(5))
+                                            .inner_margin(egui::Margin::symmetric(
+                                                TAG_PAD_X, TAG_PAD_Y,
+                                            ))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tag)
+                                                        .font(ui_font::id(11.0))
+                                                        .color(fg),
+                                                );
+                                            });
+                                        ui.add_space(TAG_GAP);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&item.text)
+                                                .font(ui_font::id(13.0))
+                                                .color(pal.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
                         }
                     });
-                    ui.add_space(4.0);
-                    let items = rel.notes.for_lang(matches!(i18n::lang(), i18n::Lang::En));
-                    for item in items {
-                        ui.horizontal(|ui| {
-                            if let Some(tag) = update::note_tag_text(item.tag) {
-                                let (bg, fg) = match item.tag {
-                                    update::NoteTag::New => (up.tag_new_fill, up.tag_new_text),
-                                    update::NoteTag::Improve => {
-                                        (up.tag_improve_fill, up.tag_improve_text)
-                                    }
-                                    update::NoteTag::Fix => (up.tag_fix_fill, up.tag_fix_text),
-                                    update::NoteTag::Other => (up.tag_fix_fill, up.tag_fix_text),
-                                };
-                                egui::Frame::NONE
-                                    .fill(bg)
-                                    .corner_radius(egui::CornerRadius::same(5))
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(tag)
-                                                .font(ui_font::id(11.0))
-                                                .color(fg),
-                                        );
-                                    });
-                                ui.add_space(2.0);
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&item.text)
-                                        .font(ui_font::id(13.0))
-                                        .color(pal.text_primary),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-                }
-            });
-        y += NOTES_MAX_H + 12.0;
+            }
+        }
     }
 
     // 链接行
     let link_label = i18n::s().update_link_changelog;
     let link_w = text_width(ui, link_label, 12.0) + 14.0;
-    let link_rect = egui::Rect::from_min_size(egui::pos2(body.left(), y), egui::vec2(link_w, 18.0));
+    let link_rect = egui::Rect::from_min_size(layout.link.min, egui::vec2(link_w, LINK_H));
     let link = ui.interact(
         link_rect,
         ui.scope_id().with("update-changelog"),
         egui::Sense::click(),
     );
-    let link_color = if link.hovered() {
+    let link_hovered = link.hovered();
+    let link_clicked = link.clicked();
+    let link_color = if link_hovered {
         pal.text_primary
     } else {
         pal.text_secondary
@@ -461,20 +654,23 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         egui::Stroke::new(1.0, link_color.gamma_multiply(0.6)),
     );
     let mut actions: Vec<WindowAction> = Vec::new();
-    if link.clicked() {
+    if link_clicked {
         actions.push(WindowAction::OpenChangelog);
     }
+    let _ = link.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    // 状态区 + 按钮区（底部对齐）
-    let actions_y = body.bottom() - BUTTON_H;
+    // 按钮区（底部对齐）；状态块位于按钮行上方，几何由 `layout_vertical` 统一分配。
+    let actions_y = layout.buttons_y;
     let mut draw_buttons = |ui: &mut egui::Ui,
                             y_buttons: f32,
                             defs: &[(&str, BtnStyle, bool, WindowAction)],
                             enabled: bool| {
-        let mut x_right = body.right();
-        for (label, style, left, action) in defs {
-            let w = text_width(ui, label, 13.0) + BUTTON_PAD_X * 2.0;
-            let rect = place_button(body, y_buttons, w, *left, &mut x_right);
+        let widths: Vec<(f32, bool)> = defs
+            .iter()
+            .map(|(label, _, left, _)| (text_width(ui, label, 13.0) + BUTTON_PAD_X * 2.0, *left))
+            .collect();
+        let rects = button_rects(body, y_buttons, &widths);
+        for ((label, style, _, action), rect) in defs.iter().zip(rects) {
             let clicked = if enabled {
                 button(ui, rect, label, *style, &pal, &up, label)
             } else {
@@ -489,41 +685,44 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
 
     match &phase {
         UpdatePhase::Downloading { received, total } => {
-            // 进度条（高 6）+ 文案行 + 取消
+            // 进度条（高 6）+ 8 间距 + 文案行 + 取消
             let ratio = if *total > 0 {
                 (*received as f32 / *total as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let track = egui::Rect::from_min_size(
-                egui::pos2(body.left(), actions_y - 42.0),
-                egui::vec2(body.width(), 6.0),
-            );
-            ui.painter()
-                .rect_filled(track, egui::CornerRadius::same(3), up.progress_track);
-            if ratio > 0.0 {
-                let fill = egui::Rect::from_min_size(
-                    track.min,
-                    egui::vec2(track.width() * ratio, track.height()),
+            if let Some(state_rect) = layout.state {
+                let track = egui::Rect::from_min_size(
+                    egui::pos2(body.left(), state_rect.top()),
+                    egui::vec2(body.width(), PROGRESS_BAR_H),
                 );
                 ui.painter()
-                    .rect_filled(fill, egui::CornerRadius::same(3), up.accent);
+                    .rect_filled(track, egui::CornerRadius::same(3), up.progress_track);
+                if ratio > 0.0 {
+                    let fill = egui::Rect::from_min_size(
+                        track.min,
+                        egui::vec2(track.width() * ratio, track.height()),
+                    );
+                    ui.painter()
+                        .rect_filled(fill, egui::CornerRadius::same(3), up.accent);
+                }
+                let pct = (ratio * 100.0).round() as u32;
+                let meta_y = track.bottom() + PROGRESS_META_GAP + STATUS_LINE_H / 2.0;
+                ui.painter().text(
+                    egui::pos2(track.left(), meta_y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::format::download_progress_bytes(*received, *total),
+                    ui_font::id(12.0),
+                    pal.text_secondary,
+                );
+                ui.painter().text(
+                    egui::pos2(track.right(), meta_y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{pct}%"),
+                    ui_font::id(12.0),
+                    pal.text_secondary,
+                );
             }
-            let pct = (ratio * 100.0).round() as u32;
-            ui.painter().text(
-                egui::pos2(track.left(), track.bottom() + 12.0),
-                egui::Align2::LEFT_CENTER,
-                i18n::format::download_progress_bytes(*received, *total),
-                ui_font::id(12.0),
-                pal.text_secondary,
-            );
-            ui.painter().text(
-                egui::pos2(track.right(), track.bottom() + 12.0),
-                egui::Align2::RIGHT_CENTER,
-                format!("{pct}%"),
-                ui_font::id(12.0),
-                pal.text_secondary,
-            );
             let cancel_label = i18n::s().update_btn_cancel;
             draw_buttons(
                 ui,
@@ -533,27 +732,31 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             );
         }
         UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => {
-            let text = if matches!(phase, UpdatePhase::Verifying { .. }) {
-                i18n::s().update_status_verifying
-            } else {
-                i18n::s().update_status_installing
-            };
-            ui.painter().text(
-                egui::pos2(body.center().x, actions_y + BUTTON_H / 2.0),
-                egui::Align2::CENTER_CENTER,
-                text,
-                ui_font::id(13.0),
-                pal.text_secondary,
-            );
+            if let Some(state_rect) = layout.state {
+                let text = if matches!(&phase, UpdatePhase::Verifying { .. }) {
+                    i18n::s().update_status_verifying
+                } else {
+                    i18n::s().update_status_installing
+                };
+                ui.painter().text(
+                    egui::pos2(body.center().x, state_rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    ui_font::id(13.0),
+                    pal.text_secondary,
+                );
+            }
         }
         UpdatePhase::DownloadFailed { reason, .. } => {
-            ui.painter().text(
-                egui::pos2(body.left(), actions_y - 18.0),
-                egui::Align2::LEFT_CENTER,
-                update::apply_error_text(*reason),
-                ui_font::id(12.0),
-                up.error_text,
-            );
+            if let Some(state_rect) = layout.state {
+                ui.painter().text(
+                    egui::pos2(body.left(), state_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    update::apply_error_text(*reason),
+                    ui_font::id(12.0),
+                    up.error_text,
+                );
+            }
             let skip_label = i18n::s().update_btn_skip;
             let later_label = i18n::s().update_btn_later;
             let retry_label = i18n::s().update_btn_retry;
@@ -574,12 +777,6 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             );
         }
         _ => {
-            // Available / 其他：按安装资格决定主动作
-            let blocked = match &eligibility {
-                Some(Err(block)) => Some(*block),
-                _ => None,
-            };
-            let pending = eligibility.is_none() && release.is_some();
             if pending {
                 // 资格判定尚未返回：三个按钮均禁用（设计 §4.2「待下载（资格判定中）」）。
                 let skip_label = i18n::s().update_btn_skip;
@@ -605,23 +802,22 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                     ],
                     false,
                 );
-            } else if let Some(block) = blocked {
-                let notice = update::install_block_text(block);
-                let note_rect = egui::Rect::from_min_max(
-                    egui::pos2(body.left(), actions_y - 56.0),
-                    egui::pos2(body.right(), actions_y - 8.0),
-                );
-                ui.painter()
-                    .rect_filled(note_rect, egui::CornerRadius::same(7), up.warn_fill);
-                let wrap_w = note_rect.width() - 20.0;
-                let galley =
+            } else if blocked.is_some() {
+                if let (Some(galley), Some(note_rect)) = (warn.as_ref(), layout.state) {
                     ui.painter()
-                        .layout(notice.to_owned(), ui_font::id(12.0), up.warn_text, wrap_w);
-                ui.painter().with_clip_rect(note_rect).galley(
-                    egui::pos2(note_rect.left() + 10.0, note_rect.top() + 7.0),
-                    galley,
-                    up.warn_text,
-                );
+                        .rect_filled(note_rect, egui::CornerRadius::same(7), up.warn_fill);
+                    // 裁切到实测告示块高（galley 高 + 2×7 内边距），不用固定 48px。
+                    let clip = egui::Rect::from_min_size(
+                        note_rect.min,
+                        egui::vec2(note_rect.width(), galley.size().y + WARN_PAD_Y * 2.0),
+                    )
+                    .intersect(note_rect);
+                    ui.painter().with_clip_rect(clip).galley(
+                        egui::pos2(note_rect.left() + WARN_PAD_X, note_rect.top() + WARN_PAD_Y),
+                        galley.clone(),
+                        up.warn_text,
+                    );
+                }
                 let skip_label = i18n::s().update_btn_skip;
                 let later_label = i18n::s().update_btn_later;
                 let download_label = i18n::s().update_action_download;
@@ -694,7 +890,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     // 窗口内 1px 描边
     ui.painter().rect_stroke(
         ui.max_rect(),
-        egui::CornerRadius::same(12),
+        egui::CornerRadius::same(st::WINDOW_RADIUS),
         egui::Stroke::new(1.0, pal.window_stroke),
         egui::StrokeKind::Inside,
     );
@@ -730,8 +926,156 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Window
     }
 }
 
+/// 隐藏更新窗口（与设置窗 hide 同法）：置隐藏态 + Visible(false) + 缩窗定时器 +
+/// Dock 图标互查（根窗/设置窗仍可见时保留图标）。
 fn hide_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     lock_shared(shared).update.hide_window();
     ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
+    platform::schedule_surface_shrink();
+    // 本函数自身正在隐藏更新窗口，故只需互查另外两扇主窗口（根窗/设置窗）。
+    if platform::root_visible() != Some(true) && platform::settings_visible() != Some(true) {
+        platform::set_dock_icon(false);
+    }
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    log::info!("更新窗口隐藏(open=false)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body() -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(PAD_X, 48.0),
+            egui::pos2(UPDATE_W - PAD_X, UPDATE_H - 20.0),
+        )
+    }
+
+    fn assert_no_overlap(layout: &VerticalLayout, body: egui::Rect) {
+        let bottom_top = layout.state.map_or(layout.buttons_y, |r| r.top());
+        assert!(
+            layout.link.bottom() <= bottom_top,
+            "链接行与底部区重叠: link.bottom={} bottom_top={bottom_top}",
+            layout.link.bottom()
+        );
+        assert!(
+            layout.link.top() >= body.top(),
+            "链接行超出 body 顶边: {}",
+            layout.link.top()
+        );
+        assert_eq!(layout.buttons_y + BUTTON_H, body.bottom());
+        if let Some(notes) = layout.notes {
+            assert!(
+                notes.bottom() <= layout.link.top(),
+                "说明卡与链接行重叠: notes.bottom={} link.top={}",
+                notes.bottom(),
+                layout.link.top()
+            );
+            assert!(notes.top() >= body.top(), "说明卡超出 body 顶边");
+            assert!(notes.height() <= NOTES_MAX_H);
+        }
+        if let Some(state) = layout.state {
+            assert!(
+                state.bottom() <= layout.buttons_y - STATE_GAP,
+                "状态块与按钮行重叠"
+            );
+            assert!(state.top() >= body.top(), "状态块超出 body 顶边");
+        }
+    }
+
+    /// 六种状态代表高度（可用 / 告示公告 / 旧清单 / 下载 / 校验安装 / 失败）下
+    /// 垂直布局无重叠、不越界；说明内容由短到长均成立。
+    #[test]
+    fn layout_has_no_overlap_across_states() {
+        let body = body();
+        for state_h in [0.0, 32.0, 18.0, 46.0, 120.0] {
+            for notes in [None, Some(0.0), Some(40.0), Some(200.0), Some(5000.0)] {
+                let l = layout_vertical(body, HEADER_H, notes, state_h);
+                assert_no_overlap(&l, body);
+            }
+        }
+    }
+
+    /// 说明卡随内容自适应（短内容不留 260 空白），长内容 clamp 到剩余空间与上限。
+    #[test]
+    fn notes_card_is_adaptive_and_clamped() {
+        let body = body();
+        let short = layout_vertical(body, HEADER_H, Some(40.0), 0.0);
+        let n = short.notes.unwrap();
+        assert_eq!(n.height(), 40.0 + NOTES_PAD_Y * 2.0);
+        assert!(n.height() < NOTES_MAX_H);
+
+        let long = layout_vertical(body, HEADER_H, Some(5000.0), 0.0);
+        let ln = long.notes.unwrap();
+        assert!(ln.height() <= NOTES_MAX_H);
+        assert!(ln.bottom() <= long.link.top());
+        assert!(notes_inner_height(ln) > 0.0);
+
+        // 告示块越高，说明卡可用高度越小；仍无重叠。
+        let blocked = layout_vertical(body, HEADER_H, Some(5000.0), 120.0);
+        let bn = blocked.notes.unwrap();
+        assert!(bn.height() < ln.height());
+        assert_no_overlap(&blocked, body);
+    }
+
+    /// 右侧按钮依调用顺序从右往左排，间距固定；左侧幽灵按钮外伸 body 左缘 6。
+    #[test]
+    fn button_row_places_right_buttons_right_to_left_and_ghost_left() {
+        let body = body();
+        let y = body.bottom() - BUTTON_H;
+        let rects = button_rects(body, y, &[(88.0, true), (80.0, false), (60.0, false)]);
+        assert_eq!(rects[0].left(), body.left() - GHOST_LEFT_INSET);
+        assert_eq!(rects[0].width(), 88.0);
+        assert_eq!(rects[1].right(), body.right());
+        assert_eq!(rects[1].left(), body.right() - 80.0);
+        assert_eq!(rects[2].right(), rects[1].left() - BUTTON_GAP);
+        assert_eq!(rects[2].width(), 60.0);
+        for r in &rects {
+            assert_eq!(r.top(), y);
+            assert_eq!(r.height(), BUTTON_H);
+        }
+        assert!(rects[0].right() < rects[2].left(), "幽灵按钮与右侧按钮重叠");
+    }
+
+    /// 禁用态：填充与文字减半且忽略 hover/pressed；启用态悬停变亮（钉住禁用分支）。
+    #[test]
+    fn disabled_button_dims_without_hover() {
+        let pal = st::dark();
+        let up = update_tokens::dark();
+        let disabled = BtnState::disabled();
+        assert!(!disabled.enabled);
+        let primary_disabled = button_colors(BtnStyle::Primary, &pal, &up, disabled);
+        assert_eq!(primary_disabled.0, up.accent.gamma_multiply(0.5));
+        assert_eq!(primary_disabled.1, up.on_accent.gamma_multiply(0.5));
+        let hovered_disabled = BtnState {
+            enabled: false,
+            hovered: true,
+            pressed: true,
+        };
+        assert_eq!(
+            button_colors(BtnStyle::Primary, &pal, &up, hovered_disabled),
+            primary_disabled,
+            "禁用态不得出现悬停/按下视觉"
+        );
+        let hovered = button_colors(BtnStyle::Primary, &pal, &up, BtnState::enabled(true, false));
+        assert_eq!(hovered.0, up.accent_hover);
+        assert_ne!(hovered, primary_disabled);
+
+        let soft_disabled = button_colors(BtnStyle::Soft, &pal, &up, disabled);
+        assert_eq!(
+            soft_disabled,
+            (
+                pal.control_fill.gamma_multiply(0.5),
+                pal.control_text.gamma_multiply(0.5)
+            )
+        );
+        let ghost_disabled = button_colors(BtnStyle::Ghost, &pal, &up, hovered_disabled);
+        assert_eq!(
+            ghost_disabled,
+            (
+                egui::Color32::TRANSPARENT.gamma_multiply(0.5),
+                up.ghost_text.gamma_multiply(0.5)
+            )
+        );
+    }
 }

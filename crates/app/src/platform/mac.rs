@@ -650,6 +650,7 @@ pub(crate) fn shrink_hidden_windows() -> bool {
         return false;
     };
     let overlay = find_window_by_title(mtm, Some(&root), &[OVERLAY_TITLE]);
+    let update = find_window_by_title(mtm, Some(&root), &update_window_titles());
     let mut windows = vec![
         (&root, MainWindow::Root, "root"),
         (&palette, MainWindow::Palette, "palette"),
@@ -660,11 +661,20 @@ pub(crate) fn shrink_hidden_windows() -> bool {
     }
     // 最小化窗口的恢复可能绕过本 app 的显示路径(点 Dock 图标),1×1 尺寸会
     // 直接呈现在用户面前;全屏窗口的尺寸由系统 Space 管理。两类一律不缩。
-    if windows.iter().any(|(win, _, _)| {
+    // 更新窗口不参与缩窗（show_update_window 不恢复 contentSize），但可见/
+    // 最小化/全屏时同样必须整轮跳过，避免连同其余窗口一起缩小。
+    let update_blocks_shrink = update.as_ref().is_some_and(|win| {
         win.isVisible()
             || win.isMiniaturized()
             || win.styleMask().contains(NSWindowStyleMask::FullScreen)
-    }) {
+    });
+    if update_blocks_shrink
+        || windows.iter().any(|(win, _, _)| {
+            win.isVisible()
+                || win.isMiniaturized()
+                || win.styleMask().contains(NSWindowStyleMask::FullScreen)
+        })
+    {
         log::info!("全隐缩窗:仍有可见/最小化/全屏主窗口,跳过");
         crate::engine_launcher::set_ui_hidden(false);
         return false;
@@ -697,6 +707,13 @@ pub(crate) fn shrink_hidden_windows() -> bool {
         // AppKit 调用后复核:期间有窗口被显示(重入帧)→ 回滚本窗口并放弃。
         if let Some((_, _, visible_name)) = windows.iter().find(|(w, _, _)| w.isVisible()) {
             log::warn!("全隐缩窗:{visible_name} 在缩窗期间变为可见,回滚 {name} 并放弃本轮");
+            win.setContentSize(before);
+            PALETTE.with(|cell| cell.borrow_mut().shrunk.set(kind, None));
+            crate::engine_launcher::set_ui_hidden(false);
+            return kept;
+        }
+        if update.as_ref().is_some_and(|w| w.isVisible()) {
+            log::warn!("全隐缩窗:更新窗口在缩窗期间变为可见,回滚 {name} 并放弃本轮");
             win.setContentSize(before);
             PALETTE.with(|cell| cell.borrow_mut().shrunk.set(kind, None));
             crate::engine_launcher::set_ui_hidden(false);

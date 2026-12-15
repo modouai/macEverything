@@ -2028,9 +2028,11 @@ fn apply_autostart(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: bo
 /// 录制取消挂起由 `App::logic` 消费：录制中恢复旧热键，未录制则无操作。
 fn hide(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     hide_with_command(&mut lock_shared(shared).settings, ctx);
-    // Dock 图标互查:根窗(完整窗口)仍可见则保留图标,否则收回
+    // Dock 图标互查:根窗(完整窗口)/更新窗口仍可见则保留图标,否则收回
     // (图标跟随「任一主窗口可见」,与完整窗口的显示/隐藏点共用语义)。
-    if crate::platform::root_visible() != Some(true) {
+    if crate::platform::root_visible() != Some(true)
+        && crate::platform::update_window_visible() != Some(true)
+    {
         crate::platform::set_dock_icon(false);
     }
     log::info!("设置窗口隐藏(open=false;录制取消挂起)");
