@@ -1389,7 +1389,10 @@ pub fn show_update_window(center: bool) -> Result<()> {
     cancel_surface_shrink();
     restore_window_size(&win, MainWindow::Update);
     let app = NSApplication::sharedApplication(mtm);
-    app.activate();
+    // 硬激活（同 show_root_window）：悬浮条是 non-activating panel，点击不授予
+    // 激活许可；macOS 14+ 无参 activate() 会静默失败，窗口被前台应用压在下面。
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     if win.isMiniaturized() {
         win.deminiaturize(None);
         log::info!("更新窗口最小化中:deminiaturize 恢复");
@@ -1408,8 +1411,13 @@ pub fn show_update_window(center: bool) -> Result<()> {
         let origin = settings_origin(visible, frame.size.width, frame.size.height);
         win.setFrameOrigin(origin);
     }
+    // 从悬浮条（可能是他人全屏 Space 上的 non-activating panel）进入更新窗口时，
+    // 允许窗口跟随当前 Space，否则会留在 App 原 Space 且不可见（同根窗 2026-10-19）。
+    win.setCollectionBehavior(
+        win.collectionBehavior() | NSWindowCollectionBehavior::MoveToActiveSpace,
+    );
     win.orderFrontRegardless();
-    win.makeKeyWindow();
+    win.makeKeyAndOrderFront(None);
     let f = win.frame();
     log::info!(
         "更新窗口唤起:center={center} isVisible={} isKey={} frame={:.0}x{:.0}@({:.0},{:.0})",

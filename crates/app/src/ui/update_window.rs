@@ -45,10 +45,14 @@ const BUTTON_PAD_X: f32 = 12.0;
 const BUTTON_GAP: f32 = 8.0;
 /// 左侧幽灵按钮左缘相对 body 左缘的外伸量（按钮内再垫内边距，文字落在 body 内）。
 const GHOST_LEFT_INSET: f32 = 6.0;
-/// 说明条目标签底板水平/垂直内边距与标签-文本间距。
+/// 说明条目标签底板水平/垂直内边距、标签-文本间距与条目间距（对齐原型定稿 8）。
 const TAG_PAD_X: i8 = 6;
 const TAG_PAD_Y: i8 = 1;
-const TAG_GAP: f32 = 2.0;
+const TAG_GAP: f32 = 8.0;
+/// 版本组：版本号与日期间距、标题行与条目间距、跨版本组分隔线上下留白（对齐原型定稿）。
+const VERSION_GAP: f32 = 8.0;
+const NOTES_ITEM_GAP: f32 = 8.0;
+const NOTES_GROUP_GAP: f32 = 10.0;
 
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("update-window")
@@ -146,10 +150,13 @@ fn measure_notes_height(ui: &egui::Ui, newer: &[update::Release], en: bool, inne
     let mut h = 0.0_f32;
     for (gi, rel) in newer.iter().enumerate() {
         if gi > 0 {
-            h += 8.0 + 1.0 + 9.0; // 分隔线上下留白 + 1px 线
+            h += NOTES_GROUP_GAP + 1.0 + NOTES_GROUP_GAP; // 分隔线上下留白 + 1px 线
         }
-        h += line13 + 4.0; // 版本行 + 间距
-        for item in rel.notes.for_lang(en) {
+        h += line13 + VERSION_GAP; // 版本行 + 与条目的间距
+        for (ii, item) in rel.notes.for_lang(en).iter().enumerate() {
+            if ii > 0 {
+                h += NOTES_ITEM_GAP;
+            }
             let (tag_w, tag_h) = match update::note_tag_text(item.tag) {
                 Some(tag) => (
                     text_width(ui, tag, 11.0) + f32::from(TAG_PAD_X) * 2.0,
@@ -169,7 +176,7 @@ fn measure_notes_height(ui: &egui::Ui, newer: &[update::Release], en: bool, inne
                 )
                 .size()
                 .y;
-            h += tag_h.max(text_h) + 4.0;
+            h += tag_h.max(text_h);
         }
     }
     h
@@ -564,14 +571,14 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                     .show(&mut child, |ui| {
                         for (gi, rel) in newer.iter().enumerate() {
                             if gi > 0 {
-                                ui.add_space(8.0);
+                                ui.add_space(NOTES_GROUP_GAP);
                                 let r = ui.available_rect_before_wrap();
                                 ui.painter().rect_filled(
                                     egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 1.0)),
                                     egui::CornerRadius::ZERO,
                                     pal.divider,
                                 );
-                                ui.add_space(9.0);
+                                ui.add_space(NOTES_GROUP_GAP);
                             }
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -581,6 +588,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                                         .strong(),
                                 );
                                 if !rel.date.is_empty() {
+                                    ui.add_space(VERSION_GAP);
                                     ui.label(
                                         egui::RichText::new(&rel.date)
                                             .font(ui_font::id(11.5))
@@ -588,8 +596,11 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                                     );
                                 }
                             });
-                            ui.add_space(4.0);
-                            for item in rel.notes.for_lang(en) {
+                            ui.add_space(VERSION_GAP);
+                            for (ii, item) in rel.notes.for_lang(en).iter().enumerate() {
+                                if ii > 0 {
+                                    ui.add_space(NOTES_ITEM_GAP);
+                                }
                                 ui.horizontal_top(|ui| {
                                     if let Some(tag) = update::note_tag_text(item.tag) {
                                         let (bg, fg) = match item.tag {
@@ -630,7 +641,6 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                                         .wrap(),
                                     );
                                 });
-                                ui.add_space(4.0);
                             }
                         }
                     });
