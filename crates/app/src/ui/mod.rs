@@ -512,7 +512,6 @@ fn open_settings(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
 }
 
 /// 打开更新窗口：置开窗态、触发资格判定（一次）、原生居中/置前。
-#[allow(dead_code)] // 更新窗口入口（Task 13/14 接线）消费
 fn open_update_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let (was_open, center) = {
         let mut s = lock_shared(shared);
@@ -605,7 +604,6 @@ pub(crate) fn update_updates_dir() -> std::path::PathBuf {
 }
 
 /// 跳过某版本：写共享态 + 落盘 settings.toml（失败只记日志）。
-#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, version: &str) {
     log::info!("跳过版本 v{version}");
     let (data_dir, file, settings_open, update_open) = {
@@ -2496,6 +2494,9 @@ fn draw_palette(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         send_palette_hide(&ctx, "视口关闭请求");
     }
 
+    // 下沿更新提示条：仅 Available 且未被跳过时显示。
+    let banner = s.update.hint_version().map(str::to_owned);
+    s.palette.update_banner = banner;
     let action = s.palette.draw(ui);
     match action {
         Some(palette::Action::Hide) => {
@@ -2503,6 +2504,25 @@ fn draw_palette(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             // (egui 命令只入队列、无 AppKit 调用,持锁安全)。
             hide_palette_state(&mut s);
             send_palette_hide(&ctx, "Esc/打开成功/失焦");
+        }
+        Some(palette::Action::UpdateOpen) => {
+            log::info!("悬浮条:点击更新提示条,打开更新窗口");
+            hide_palette_state(&mut s);
+            send_palette_hide(&ctx, "打开更新窗口");
+            drop(s);
+            platform::sync_blur(
+                false,
+                palette::PANEL_RADIUS_F64,
+                palette::MASCOT_STRIP as f64,
+                0.0,
+            );
+            open_update_window(shared, &ctx);
+            return;
+        }
+        Some(palette::Action::UpdateSkip(version)) => {
+            drop(s);
+            apply_skip_version(shared, &ctx, &version);
+            return;
         }
         Some(palette::Action::FullWindow) => {
             // ⌥↵:查询词灌入完整窗口并立即查询(空词 = 清空态开窗);随后聚焦 + 补查状态。

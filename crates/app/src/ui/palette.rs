@@ -42,6 +42,8 @@ use crate::ui::font as ui_font;
 use crate::ui::icons;
 use crate::ui::mascot;
 use crate::ui::tokens as tk;
+use crate::ui::update_bar;
+use crate::ui::update_tokens;
 use client::{DaemonPaths, StatusOutcome};
 use protocol::HitEntry;
 
@@ -275,6 +277,10 @@ pub enum Action {
     Hide,
     /// ⌥↵:打开完整窗口并带当前查询词(上层消费 `full_window_request` → `ResultsState::set_query`)。
     FullWindow,
+    /// 点击下沿更新提示条（非 × 区域）：打开更新窗口。
+    UpdateOpen,
+    /// 点击提示条 ×：跳过该版本。
+    UpdateSkip(String),
 }
 
 /// headless 测试探针:搜索行关键矩形(输入/图标左缘、角标 chip 宽、面板左缘/顶边)。
@@ -298,6 +304,8 @@ struct SearchRowProbe {
 pub struct PaletteState {
     pub session: Session,
     pub input: String,
+    /// 下沿更新提示条显示的版本号（`None` = 不显示；每帧由 `draw_palette` 写入）。
+    pub update_banner: Option<String>,
     pub results: Vec<HitEntry>,
     pub selected: usize,
     pub total: u32,
@@ -451,6 +459,7 @@ impl PaletteState {
         Self {
             session: Session::new(DEBOUNCE),
             input: String::new(),
+            update_banner: None,
             results: Vec::new(),
             selected: 0,
             total: 0,
@@ -865,6 +874,7 @@ impl PaletteState {
         let mut at_bottom = false;
         // 本帧「打开完整窗口」按钮被点击（画完在动作段消费）。
         let mut btn_full = false;
+        let mut banner_action: Option<update_bar::BannerAction> = None;
         // 测试探针：搜索行关键矩形（生产构建不编译）。
         #[cfg(test)]
         let mut search_probe: Option<SearchRowProbe> = None;
@@ -1122,6 +1132,30 @@ impl PaletteState {
                 ui.add_space(tk::DIVIDER_H);
                 // —— 页脚（高 38）——
                 draw_footer(ui, has_query, total, &t);
+                // —— 更新提示条（面板下沿、最底一条，高 36；页脚下方）——
+                if let Some(version) = self.update_banner.clone() {
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            sep.min,
+                            egui::vec2(panel_w - 2.0, tk::DIVIDER_H),
+                        ),
+                        0,
+                        t.divider,
+                    );
+                    ui.add_space(tk::DIVIDER_H);
+                    let up = update_tokens::palette(ui.visuals().dark_mode);
+                    let pal = crate::ui::settings_tokens::palette(ui.visuals().dark_mode);
+                    banner_action = update_bar::draw_palette_banner(
+                        ui,
+                        panel_w,
+                        &version,
+                        &up,
+                        pal.text_primary,
+                        pal.control_fill,
+                        pal.text_secondary,
+                    );
+                }
                 input_resp
             });
         #[cfg(test)]
@@ -1361,6 +1395,17 @@ impl PaletteState {
                 action = self.open_selected(false);
             }
             self.pending_row_open = false;
+        }
+
+        // 提示条动作优先级低于键位动作（同帧两者都有时按用户最后一次意图取键位）。
+        if action.is_none() {
+            match banner_action {
+                Some(update_bar::BannerAction::Open) => action = Some(Action::UpdateOpen),
+                Some(update_bar::BannerAction::Skip(version)) => {
+                    action = Some(Action::UpdateSkip(version))
+                }
+                None => {}
+            }
         }
 
         // —— 失焦隐藏 + 切 Space 豁免(product §1 键位表 2026-10-16 定)——
@@ -3910,5 +3955,40 @@ mod tests {
                 "点击第 {row} 行（x={x}, 行内 y={dy}）应选中该行"
             );
         }
+    }
+
+    /// 下沿提示条：有 banner 时面板自然高恰好增加「分隔线 1 + 提示条 36」。
+    #[test]
+    fn update_banner_adds_bottom_strip_to_panel_height() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        for _ in 0..2 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let base = st.natural_h;
+        assert_eq!(base, 176.0, "空态自然高 176");
+
+        st.update_banner = Some("2.9.0".into());
+        probe_frame(&ctx, &mut st, vec![]);
+        assert!(
+            (st.natural_h - (base + 1.0 + update_bar::BAR_H)).abs() < 0.5,
+            "有提示条时自然高 +37：base={base} got={}",
+            st.natural_h
+        );
+
+        st.update_banner = None;
+        probe_frame(&ctx, &mut st, vec![]);
+        assert!(
+            (st.natural_h - base).abs() < 0.5,
+            "无提示条回到原高：got={}",
+            st.natural_h
+        );
     }
 }
