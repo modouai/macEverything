@@ -779,7 +779,8 @@ pub fn panel_assist_trusted() -> bool {
     }
 }
 
-/// 启动访达 ⌘X 剪切运行时(主线程;幂等)。false = tap 线程未就绪(未授权等)。
+/// 启动访达 ⌘X 剪切运行时(主线程;幂等)。true = tap 线程已起(是否已建 tap
+/// 取决于授权与前台,失败按日志重试);false = 线程创建/初始化失败(或非主线程)。
 #[allow(dead_code)] // Task 6/7 接线消费
 pub fn finder_cut_start() -> bool {
     #[cfg(target_os = "macos")]

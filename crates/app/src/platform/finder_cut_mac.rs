@@ -19,13 +19,18 @@ use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSPasteboard, NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
-use objc2_foundation::{NSActivityOptions, NSNotification, NSObject, NSProcessInfo, NSString};
+use objc2_foundation::{
+    NSActivityOptions, NSArray, NSNotification, NSObject, NSProcessInfo, NSString, NSURL,
+};
 
 use super::ax_ffi::{self, attr};
 use super::cg_events;
-use super::finder_cut::{self, classify_key, CutPhase, FocusKind, KeyKind};
+use super::finder_cut::{
+    self, classify_key, CutPhase, FocusKind, KeyKind, Mods, PhaseTag, TapDecision, TickEvent,
+    Tracker,
+};
 
 /// 用户开关 ∧ 授权(主线程写)。
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -74,6 +79,15 @@ thread_local! {
         const { RefCell::new(None) };
     /// 信号源保活(tap 线程)。
     static SOURCE: RefCell<Option<ax_ffi::AXRef>> = const { RefCell::new(None) };
+    /// 主线程 arming 轮询链(一次剪切一条;seq 代际防止旧链回写)。
+    static CHAIN: RefCell<Option<TickChain>> = const { RefCell::new(None) };
+}
+
+struct TickChain {
+    seq: u64,
+    tracker: Tracker,
+    last_gen: i64,
+    last_count: usize,
 }
 
 /// 主线程调用:注册前台观察者、置启用、起 tap 线程、持 App Nap 抑制。
@@ -93,6 +107,7 @@ pub fn start() -> bool {
         maybe_schedule_retry();
     } else {
         ENABLED.store(false, Ordering::SeqCst);
+        signal_tap_thread();
     }
     ok
 }
@@ -145,6 +160,7 @@ pub fn stop() {
     ENABLED.store(false, Ordering::SeqCst);
     PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
     ARM_SEQ.fetch_add(1, Ordering::SeqCst);
+    CHAIN.with(|c| *c.borrow_mut() = None);
     signal_tap_thread();
     end_activity();
     log::info!("finder-cut: 已停用");
@@ -282,8 +298,10 @@ fn run_loop_thread(ready: mpsc::SyncSender<bool>) {
     ax_ffi::attach_signal_source(&src);
     let raw_src = src.raw();
     SOURCE.with(|c| *c.borrow_mut() = Some(src));
-    THREAD_SRC.store(raw_src, Ordering::SeqCst);
+    // 先发布 RL 再发布 SRC:并发 signal_tap_thread 先读 SRC 后读 RL(SeqCst),
+    // 不会看到新 SRC 却配到旧的 null RL。
     THREAD_RL.store(ax_ffi::current_runloop_raw(), Ordering::SeqCst);
+    THREAD_SRC.store(raw_src, Ordering::SeqCst);
     // 初始同步:start() 里的 note_frontmost 发生在 THREAD_SRC 发布之前(信号空转),
     // 这里按已就位的原子建 tap 并设启用位。
     apply_tap_state();
@@ -352,7 +370,262 @@ extern "C" fn tap_callback(
     if PROBE.load(Ordering::SeqCst) {
         probe_log(type_, event);
     }
-    event
+    if cg_events::is_key_down(type_) {
+        on_key_down(event)
+    } else if cg_events::is_key_up(type_) {
+        on_key_up(event)
+    } else {
+        event
+    }
+}
+
+fn on_key_up(event: *mut c_void) -> *mut c_void {
+    let keycode = cg_events::event_keycode(event);
+    let swallow = HELD.with(|h| h.borrow_mut().remove(&keycode));
+    if swallow {
+        std::ptr::null_mut()
+    } else {
+        event
+    }
+}
+
+fn on_key_down(event: *mut c_void) -> *mut c_void {
+    let keycode = cg_events::event_keycode(event);
+    let autorepeat = cg_events::event_autorepeat(event);
+    let mut repeat_of_held = false;
+    HELD.with(|h| {
+        let mut held = h.borrow_mut();
+        if held.contains(&keycode) {
+            if autorepeat {
+                repeat_of_held = true;
+            } else {
+                held.remove(&keycode); // 漏掉的 keyUp:按新的首次按下处理
+            }
+        }
+    });
+    if repeat_of_held {
+        return std::ptr::null_mut();
+    }
+
+    let mods = mods_from_flags(cg_events::event_flags(event));
+    // 便宜的先判:修饰位不匹配直接放行——在访达里打字时不做布局翻译、
+    // 也不发 AX 查询(否则每个 x/v 键都会打一次 AX 往返)。
+    let kind = if mods.command_only() {
+        let kind = classify_key(
+            translate_char(keycode, cg_events::event_keyboard_type(event)),
+            keycode,
+        );
+        if !matches!(kind, KeyKind::Cut | KeyKind::Paste) {
+            return event;
+        }
+        kind
+    } else if mods.bare() {
+        if keycode != finder_cut::KEY_ESCAPE {
+            return event;
+        }
+        KeyKind::Escape
+    } else {
+        return event;
+    };
+
+    let (tag, generation) = CutPhase::unpack(PHASE.load(Ordering::SeqCst));
+    let generation_matches = tag == PhaseTag::Armed && pasteboard_generation() == generation;
+    if tag == PhaseTag::Armed && !generation_matches {
+        // 剪切已作废(剪贴板被别的复制作废):惰性收敛。
+        PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+    }
+    let phase = match tag {
+        PhaseTag::Idle => CutPhase::Idle,
+        PhaseTag::Arming => CutPhase::Arming {
+            before: generation,
+            started_ms: 0,
+        },
+        PhaseTag::Armed => CutPhase::Armed {
+            generation,
+            settle_until_ms: 0,
+        },
+    };
+    // Paste/Esc 未 Armed 或代数已不符时恒为 Pass(decide_tap 只看文本焦点),无需 AX 往返。
+    let focus_matters = matches!(phase, CutPhase::Armed { .. }) && generation_matches;
+    if kind != KeyKind::Cut && !focus_matters {
+        return event;
+    }
+    let focus = focus_kind();
+    match finder_cut::decide_tap(phase, kind, mods, focus, generation_matches) {
+        TapDecision::Pass => event,
+        TapDecision::Cut => {
+            HELD.with(|h| {
+                h.borrow_mut().insert(keycode);
+            });
+            let seq = ARM_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            // 旧 Armed 代数在吞下 ⌘X 到 begin_arming 之间不得可用。
+            PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+            dispatch2::DispatchQueue::main().exec_async(move || begin_arming(seq));
+            std::ptr::null_mut()
+        }
+        TapDecision::Move => {
+            HELD.with(|h| {
+                h.borrow_mut().insert(keycode);
+            });
+            ARM_SEQ.fetch_add(1, Ordering::SeqCst);
+            PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+            let pid = FRONT_PID.load(Ordering::SeqCst);
+            if pid > 0 {
+                cg_events::post_combo(
+                    Some(pid),
+                    cg_events::KEY_V,
+                    cg_events::FLAG_CMD | cg_events::FLAG_ALT,
+                );
+            }
+            log::info!("finder-cut: ⌘V → ⌥⌘V(移动)");
+            std::ptr::null_mut()
+        }
+        TapDecision::Cancel => {
+            // 设计 §3.6/§4:Esc 必须原样放行给访达(只通知主线程取消)。
+            ARM_SEQ.fetch_add(1, Ordering::SeqCst);
+            PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+            let expect = generation;
+            dispatch2::DispatchQueue::main().exec_async(move || cancel_if_current(expect));
+            log::info!("finder-cut: Esc 取消剪切");
+            event
+        }
+    }
+}
+
+// —— 主线程:arming 轮询与取消 ——
+
+fn begin_arming(seq: u64) {
+    if ARM_SEQ.load(Ordering::SeqCst) != seq {
+        return; // 期间又按了一次 ⌘X / 剪切已被消费:旧请求作废
+    }
+    if !ENABLED.load(Ordering::SeqCst) || FRONT_PID.load(Ordering::SeqCst) <= 0 {
+        PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+        CHAIN.with(|c| *c.borrow_mut() = None);
+        return;
+    }
+    let generation = pasteboard_generation();
+    let tracker = Tracker::start(super::monotonic_ms(), generation);
+    PHASE.store(tracker.phase.pack(), Ordering::SeqCst);
+    CHAIN.with(|chain| {
+        *chain.borrow_mut() = Some(TickChain {
+            seq,
+            tracker,
+            last_gen: generation,
+            last_count: 0,
+        });
+    });
+    let pid = FRONT_PID.load(Ordering::SeqCst);
+    cg_events::post_combo(Some(pid), cg_events::KEY_C, cg_events::FLAG_CMD);
+    schedule_tick(seq, 10);
+    log::info!("finder-cut: ⌘X → ⌘C(代数 {generation})");
+}
+
+/// 仅当 CHAIN 存的正是这条 seq 时才清:陈旧定时器不得抹掉较新的链。
+fn clear_chain_if_seq(seq: u64) {
+    CHAIN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|c| c.seq == seq) {
+            *slot = None;
+        }
+    });
+}
+
+fn schedule_tick(seq: u64, delay_ms: u64) {
+    let Ok(when) = dispatch2::DispatchTime::try_from(Duration::from_millis(delay_ms)) else {
+        log::warn!("finder-cut: 轮询定时器构造失败,放弃本次剪切观察");
+        if ARM_SEQ.load(Ordering::SeqCst) == seq {
+            PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+        }
+        clear_chain_if_seq(seq);
+        return;
+    };
+    let _ = dispatch2::DispatchQueue::main().after(when, move || tick(seq));
+}
+
+fn tick(seq: u64) {
+    if ARM_SEQ.load(Ordering::SeqCst) != seq {
+        clear_chain_if_seq(seq);
+        return;
+    }
+    let generation = pasteboard_generation();
+    let (event, keep_watching) = CHAIN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(chain) = slot.as_mut() else {
+            return (None, false);
+        };
+        if chain.seq != seq {
+            return (None, false);
+        }
+        if generation != chain.last_gen || chain.last_count == 0 {
+            chain.last_gen = generation;
+            chain.last_count = pasteboard_file_url_count();
+        }
+        let old_pack = chain.tracker.phase.pack();
+        let event = chain
+            .tracker
+            .tick(super::monotonic_ms(), generation, chain.last_count);
+        let new_pack = chain.tracker.phase.pack();
+        // 条件发布:期间 tap 线程已改相位(Move/Cancel/Cut)→ 本链陈旧作废,
+        // 不得把旧相位写回覆盖。
+        let published = PHASE
+            .compare_exchange(old_pack, new_pack, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        let keep_watching = published && chain.tracker.watching;
+        if !keep_watching {
+            *slot = None; // 只清自己的链(上面已核对 chain.seq == seq)
+        }
+        let event = if published { event } else { None };
+        (event, keep_watching)
+    });
+    match event {
+        Some(TickEvent::Armed { count }) => log::info!("finder-cut: 已剪切 {count} 项"),
+        Some(TickEvent::Expired) => log::debug!("finder-cut: 未选中文件,剪切未生效"),
+        None => {}
+    }
+    if keep_watching {
+        schedule_tick(seq, 10);
+    }
+}
+
+/// Esc 取消:代数相符才清空剪贴板(否则是别的复制,不得动)。
+fn cancel_if_current(expected: i64) {
+    if !ENABLED.load(Ordering::SeqCst) {
+        log::info!("finder-cut: 已停用,排队中的 Esc 取消不动剪贴板");
+        return;
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    if pb.changeCount() as i64 != expected {
+        log::info!("finder-cut: Esc 取消时剪贴板已被改动,不动剪贴板");
+        return;
+    }
+    pb.clearContents();
+    log::info!("finder-cut: 剪切已取消,剪贴板已清空");
+}
+
+/// 剪贴板里的文件 URL 数(主线程 arming 轮询用)。
+fn pasteboard_file_url_count() -> usize {
+    let pb = NSPasteboard::generalPasteboard();
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY:类数组只含 NSURL 类对象;options None = 不限定读取类型。
+    let Some(objects) = (unsafe { pb.readObjectsForClasses_options(&classes, None) }) else {
+        return 0;
+    };
+    objects
+        .iter()
+        .filter(|obj| {
+            obj.downcast_ref::<NSURL>()
+                .is_some_and(|url| url.isFileURL())
+        })
+        .count()
+}
+
+fn mods_from_flags(flags: u64) -> Mods {
+    Mods {
+        command: flags & cg_events::FLAG_CMD != 0,
+        option: flags & cg_events::FLAG_ALT != 0,
+        shift: flags & cg_events::FLAG_SHIFT != 0,
+        control: flags & cg_events::FLAG_CTRL != 0,
+    }
 }
 
 /// 探针:只记录,不改写事件(M0 阶段;Task 6 起同一条回调接决策)。
