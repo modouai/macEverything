@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 /// 无法应用内安装的原因（文案由 `update::install_block_text` 映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub enum InstallBlock {
     NoBundle,
     Translocated,
@@ -18,7 +17,6 @@ pub enum InstallBlock {
 }
 
 /// 资格判定所需的文件系统查询（生产 = `SystemFs`，测试 = 内存假实现）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub trait InstallFs {
     /// 目录是否可写（`access(W_OK)`）。
     fn dir_writable(&self, dir: &Path) -> bool;
@@ -31,7 +29,7 @@ pub trait InstallFs {
 }
 
 /// 从可执行文件路径推导 `.app` 包路径（`Foo.app/Contents/MacOS/<exe>` → `Foo.app`）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
+#[allow(dead_code)] // 生产路径改走 NSBundle；保留纯逻辑推导供单测覆盖
 pub fn bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     if macos.file_name()? != "MacOS" {
@@ -49,7 +47,6 @@ pub fn bundle_from_exe(exe: &Path) -> Option<PathBuf> {
 }
 
 /// 路径是否在 App Translocation 下（`/AppTranslocation/...`）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn path_is_translocated(bundle: &Path) -> bool {
     bundle
         .components()
@@ -57,13 +54,11 @@ pub fn path_is_translocated(bundle: &Path) -> bool {
 }
 
 /// 路径是否在 `/Volumes` 下（DMG / 外置卷）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn path_under_volumes(bundle: &Path) -> bool {
     bundle.starts_with("/Volumes")
 }
 
 /// 安装资格判定。`signed_ok` = 本进程是 Developer ID 签名（非 ad-hoc）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn evaluate<F: InstallFs>(
     fs: &F,
     bundle: &Path,
@@ -98,20 +93,17 @@ pub fn evaluate<F: InstallFs>(
 }
 
 /// 安装目录内的暂存新包名（同卷 rename，原子）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn incoming_path(target_bundle: &Path, pid: u32) -> Option<PathBuf> {
     let dir = target_bundle.parent()?;
     Some(dir.join(format!(".macEverything-incoming-{pid}.app")))
 }
 
 /// 安装目录里是否遗留了上次的 incoming。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn is_incoming_leftover(name: &str) -> bool {
     name.starts_with(".macEverything-incoming-") && name.ends_with(".app")
 }
 
 /// 更新缓存根目录（`~/Library/Caches/macEverything/updates`）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn updates_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Caches")
@@ -120,7 +112,6 @@ pub fn updates_dir(home: &Path) -> PathBuf {
 }
 
 /// 某版本的暂存目录与 zip 路径。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn staging_paths(updates_dir: &Path, version: &str) -> (PathBuf, PathBuf) {
     let dir = updates_dir.join(version);
     let zip = dir.join(format!("macEverything-{version}.zip"));
@@ -128,12 +119,10 @@ pub fn staging_paths(updates_dir: &Path, version: &str) -> (PathBuf, PathBuf) {
 }
 
 /// helper 脚本（常量，单测钉住）。`$1` pid / `$2` incoming / `$3` target / `$4` log。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub const HELPER_SCRIPT: &str = "#!/bin/sh\nset -u\nlog=\"$4\"\ni=0\nwhile kill -0 \"$1\" 2>/dev/null; do\n  i=$((i + 1))\n  if [ \"$i\" -gt 600 ]; then echo \"timeout: app still running\" >>\"$log\"; exit 1; fi\n  sleep 0.1\ndone\nopen -g \"$3\" >>\"$log\" 2>&1 || echo \"open failed: $?\" >>\"$log\"\nrm -rf \"$2\" >>\"$log\" 2>&1\n";
 
 /// `/bin/sh` 的完整 argv：`-c <脚本> mce-update-helper <pid> <incoming> <target> <log>`。
 /// 路径只经位置参数传入，不拼进脚本文本。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub fn helper_argv(
     pid: u32,
     incoming: &Path,
@@ -160,7 +149,6 @@ pub fn helper_argv(
 
 /// 启动清理：清空更新缓存目录内容，并删除安装目录里遗留的 incoming 目录。
 /// 失败只留痕（非关键路径）。
-#[allow(dead_code)] // 启动接线（后续任务）消费
 pub fn cleanup_leftovers(updates_dir: &Path, target_bundle: Option<&Path>) {
     if let Ok(entries) = std::fs::read_dir(updates_dir) {
         for entry in entries.flatten() {
@@ -195,7 +183,6 @@ pub fn cleanup_leftovers(updates_dir: &Path, target_bundle: Option<&Path>) {
 }
 
 /// 真实文件系统实现（std + libc）。
-#[allow(dead_code)] // 下载/安装流程（后续任务）消费
 pub struct SystemFs;
 
 impl InstallFs for SystemFs {

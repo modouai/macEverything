@@ -437,7 +437,6 @@ fn verify_static_code_with_requirement(
 
 /// 校验解包后的新 App：严格签名校验（含全部架构）+ 满足本进程的 designated
 /// requirement（同一 bundle ID 与 Team ID）+ 版本号与清单一致。
-#[allow(dead_code)] // 安装流程（后续任务）消费
 pub fn verify_app_bundle(new_app: &Path, expected_version: &str) -> Result<(), VerifyError> {
     let requirement = self_designated_requirement()?;
     verify_static_code_with_requirement(new_app, expected_version, &requirement)?;
@@ -458,7 +457,6 @@ pub fn verify_app_bundle(new_app: &Path, expected_version: &str) -> Result<(), V
 }
 
 /// 本进程是否 Developer ID 签名（取 Team ID 非空；ad-hoc / 未签名返回 false）。
-#[allow(dead_code)] // 安装资格判定（后续任务）消费
 pub fn is_developer_id_signed_self() -> bool {
     let self_static = match self_static_code() {
         Ok(code) => code,
@@ -495,7 +493,6 @@ pub fn is_developer_id_signed_self() -> bool {
 }
 
 /// 派生 helper（`/bin/sh -c <脚本> ...`，独立进程组），输出追加重定向到 `log`。
-#[allow(dead_code)] // 安装流程（后续任务）消费
 pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if let Some(parent) = log.parent() {
@@ -524,7 +521,6 @@ pub fn spawn_install_helper(argv: &[std::ffi::OsString], log: &Path) -> Result<(
 }
 
 /// 原子交换两个同卷路径（`renameatx_np(RENAME_SWAP)`）：任何时刻两者都存在。
-#[allow(dead_code)] // 安装流程（后续任务）消费
 pub fn atomic_swap(a: &Path, b: &Path) -> Result<(), String> {
     let astr = std::ffi::CString::new(a.as_os_str().as_encoded_bytes())
         .map_err(|_| "incoming 路径含 NUL".to_owned())?;

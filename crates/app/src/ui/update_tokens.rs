@@ -6,7 +6,6 @@
 use eframe::egui;
 
 /// `#RRGGBBAA` → `Color32`。
-#[allow(dead_code)]
 fn c(hex: u32) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(
         ((hex >> 24) & 0xFF) as u8,
@@ -17,13 +16,11 @@ fn c(hex: u32) -> egui::Color32 {
 }
 
 /// 更新提示条与更新窗口的全套颜色。
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct UpdatePalette {
     pub banner_fill: egui::Color32,
     pub banner_icon: egui::Color32,
     pub accent: egui::Color32,
-    #[allow(dead_code)]
     pub accent_hover: egui::Color32,
     pub on_accent: egui::Color32,
     pub tag_new_fill: egui::Color32,
@@ -39,7 +36,6 @@ pub struct UpdatePalette {
     pub ghost_text: egui::Color32,
 }
 
-#[allow(dead_code)]
 pub fn dark() -> UpdatePalette {
     UpdatePalette {
         banner_fill: c(0x7C8EFF29),
@@ -61,7 +57,6 @@ pub fn dark() -> UpdatePalette {
     }
 }
 
-#[allow(dead_code)]
 pub fn light() -> UpdatePalette {
     UpdatePalette {
         banner_fill: c(0x4A5CC414),
@@ -83,7 +78,6 @@ pub fn light() -> UpdatePalette {
     }
 }
 
-#[allow(dead_code)]
 pub fn palette(is_dark: bool) -> UpdatePalette {
     if is_dark {
         dark()

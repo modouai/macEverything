@@ -1305,7 +1305,7 @@ fn draw_about_group(
     let rows = [
         GroupRow {
             kind: RowKind::Version,
-            spec: RowSpec::new(ROW_H).with_extra(extra_for(false, extra_h)),
+            spec: RowSpec::new(ROW_H),
             error: None,
             note: None,
             note2: None,
@@ -1418,9 +1418,9 @@ fn draw_version_row(
 
     if draw_update_button(ui, button, phase, palette) {
         actions.push(match phase {
-            UpdatePhase::Available { .. } | UpdatePhase::DownloadFailed { .. } => {
-                SettingsAction::OpenUpdatePage
-            }
+            UpdatePhase::Available { .. }
+            | UpdatePhase::Downloading { .. }
+            | UpdatePhase::DownloadFailed { .. } => SettingsAction::OpenUpdatePage,
             _ => SettingsAction::CheckUpdate,
         });
     }
@@ -4276,6 +4276,13 @@ mod tests {
             (
                 UpdatePhase::Available {
                     version: "9.9.9".into(),
+                },
+                Some(SettingsAction::OpenUpdatePage),
+            ),
+            (
+                UpdatePhase::Downloading {
+                    received: 1,
+                    total: 10,
                 },
                 Some(SettingsAction::OpenUpdatePage),
             ),

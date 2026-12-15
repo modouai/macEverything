@@ -15,7 +15,6 @@ use super::{MAX_PACKAGE_BYTES, NO_PROGRESS_TIMEOUT};
 use crate::platform;
 
 /// 一次安装任务所需的全部输入（由 UI 线程在开始下载时组装）。
-#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 #[derive(Debug, Clone)]
 pub struct InstallJob {
     pub release: Release,
@@ -33,7 +32,6 @@ pub struct InstallJob {
 }
 
 /// 执行一次安装任务（在专用工作线程运行；不触碰 UI 与共享态）。
-#[allow(dead_code)] // 更新窗口 wiring（后续任务）调用
 pub fn run(job: InstallJob, id: u64, tx: Sender<UpdateEvent>, cancel: Arc<AtomicBool>) {
     let send = |kind: UpdateEventKind| {
         let _ = tx.send(UpdateEvent { job: id, kind });

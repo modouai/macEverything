@@ -32,7 +32,6 @@ pub fn update_status_downloading(received: u64, total: u64) -> String {
 }
 
 /// "正在下载 8.2 / 17.5 MiB" / "Downloading 8.2 / 17.5 MiB"。
-#[allow(dead_code)] // 更新窗口（后续任务）消费
 pub fn download_progress_bytes(received: u64, total: u64) -> String {
     let fmt = |b: u64| format!("{:.1}", b as f64 / (1024.0 * 1024.0));
     match lang() {
@@ -42,7 +41,6 @@ pub fn download_progress_bytes(received: u64, total: u64) -> String {
 }
 
 /// "2026-12-20 · 17.5 MiB"；`date` 为空时只显示大小。
-#[allow(dead_code)] // 更新窗口（后续任务）消费
 pub fn release_meta(date: &str, size: u64) -> String {
     let mib = format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0));
     if date.is_empty() {

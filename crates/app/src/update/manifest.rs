@@ -71,7 +71,6 @@ pub struct Notes {
 
 impl Notes {
     /// 按界面语言取条目；该语言为空时回退另一种语言。
-    #[allow(dead_code)] // 更新窗口（后续任务）消费
     pub fn for_lang(&self, en: bool) -> &[NoteItem] {
         let (first, second) = if en {
             (&self.en, &self.zh)

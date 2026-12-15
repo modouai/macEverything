@@ -1699,6 +1699,16 @@ impl App {
         results_open(&self.shared, ctx);
     }
 
+    /// 干净退出路径(托盘「退出」与更新安装完成共用):补写最终窗口尺寸、置
+    /// quitting 放行根窗关闭 → eframe 收尾 → on_exit 还原窗口类;`std::process::exit`
+    /// 会跳过 on_exit,platform/mac.rs 的改类还原是干净退出的必要步骤,故不用。
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        self.window_size.flush(&self.paths.data_dir);
+        self.quitting = true;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     /// 消费托盘动作(Task 16):泵线程已为本帧请求 ROOT 重绘(与热键同模式,见 tray.rs)。
     /// 返回本帧是否消费了「开机自启」切换(供设置页同步标记仲裁)。
     fn drain_tray(&mut self, ctx: &egui::Context) -> bool {
@@ -1813,11 +1823,8 @@ impl App {
                     // 窗口类;`std::process::exit` 会跳过 on_exit,platform/mac.rs 的
                     // 改类还原是干净退出的必要步骤,故不用)。
                     // 退出前把 400ms 限频窗内未落盘的最终尺寸补写(on_exit 兜底同一动作)。
-                    self.window_size.flush(&self.paths.data_dir);
                     log::info!("托盘:退出 App(引擎常驻)");
-                    self.quitting = true;
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    self.begin_quit(ctx);
                 }
                 TrayMsg::LaunchEngine => {
                     // 状态项仅在未运行时可点(tray.rs engine_launchable);拉起阻塞
@@ -2227,10 +2234,7 @@ impl eframe::App for App {
         let exit_for_update = self.shared().update.take_exit_requested();
         if exit_for_update {
             log::info!("更新:安装完成,退出 App 以重新启动");
-            self.window_size.flush(&self.paths.data_dir);
-            self.quitting = true;
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            self.begin_quit(ctx);
         }
 
         // 完整窗口(Task 17):结果会话推进——防抖到期发查询、收两路回投。

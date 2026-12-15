@@ -31,10 +31,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 响应体上限。
 pub const MAX_BODY: usize = 64 * 1024;
 /// 下载包字节上限（与清单校验一致）。
-#[allow(dead_code)] // 下载流程（后续任务）消费
 pub const MAX_PACKAGE_BYTES: u64 = manifest::MAX_PACKAGE_BYTES;
 /// 下载无进度超时：连续这么久没有新字节即判超时。
-#[allow(dead_code)] // 下载流程（后续任务）消费
 pub const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 挂机期定时自动检查间隔。
@@ -195,7 +193,6 @@ pub fn tray_enabled(phase: &UpdatePhase) -> bool {
 }
 
 /// 下载/安装失败原因文案。
-#[allow(dead_code)] // 更新窗口（后续任务）消费
 pub fn apply_error_text(err: ApplyError) -> &'static str {
     let s = crate::i18n::s();
     match err {
@@ -216,7 +213,6 @@ pub fn apply_error_text(err: ApplyError) -> &'static str {
 }
 
 /// 无法应用内安装的原因文案。
-#[allow(dead_code)] // 更新窗口（后续任务）消费
 pub fn install_block_text(block: install::InstallBlock) -> &'static str {
     use install::InstallBlock as B;
     let s = crate::i18n::s();
@@ -233,7 +229,6 @@ pub fn install_block_text(block: install::InstallBlock) -> &'static str {
 }
 
 /// 说明标签文案；`None` = 不画标签。
-#[allow(dead_code)] // 更新窗口（后续任务）消费
 pub fn note_tag_text(tag: NoteTag) -> Option<&'static str> {
     let s = crate::i18n::s();
     match tag {

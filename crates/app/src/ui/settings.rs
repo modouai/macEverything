@@ -999,12 +999,6 @@ impl SettingsState {
         self.panel_assist_error = error;
     }
 
-    /// 关于分组一次性错误。
-    #[allow(dead_code)] // 保留给关于组内联错误设置（当前仅 SaveFailed 经保存路径写入）
-    pub(crate) fn set_update_error(&mut self, error: Option<UpdateError>) {
-        self.update_error = error;
-    }
-
     /// 只清指定类别的关于组错误。
     pub(crate) fn clear_update_error(&mut self, kind: UpdateError) {
         if self.update_error == Some(kind) {

@@ -5,7 +5,6 @@
 macro_rules! catalog {
     ($( $field:ident : $zh:literal / $en:literal ),* $(,)?) => {
         #[derive(Debug, Clone, Copy)]
-        #[allow(dead_code)] // 更新窗口等新增文案暂未被旧 UI 消费
         pub struct Strings {
             $( pub $field: &'static str, )*
         }
