@@ -70,6 +70,6 @@ GUI 平台层（ADR-8，改动前先读 `docs/specs/v2-ui/tech.md`）：悬浮�
 
 1. **升版**：改 `[workspace.package].version`（严格 `major.minor.patch`）。
 2. **三门禁**：`cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`。
-3. **出包**：`bash scripts/release.sh` —— Developer ID 签名 + 公证 + staple + DMG + SHA256。`release.sh` 同时产出带 `.zip.sha256` 的 ZIP 并检查 25 MiB 上限；把 DMG/ZIP 复制到站点仓 `downloads/`，在 `version.json` 的 `releases` 顶部加条目（含中英文 `notes`），跑 `python3 scripts/check_seo.py`。
+3. **出包**：`bash scripts/release.sh` —— Developer ID 签名 + 公证 + staple + DMG + SHA256。`release.sh` 同时产出带 `.zip.sha256` 的 ZIP 并检查 25 MiB 上限，末尾打印可直接粘贴的 `version.json` 清单条目（`version`/`size`/`sha256`/`url`，`date` 与中英文 `notes` 手填，`notes` 条数须与更新日志页一致）。按站点仓 `README.md`「版本来源」把 DMG/ZIP/`.sha256` 复制到 `downloads/`、在 `version.json` 的 `releases` 顶部加条目、同步首页硬编码区块并在改 `assets/` 时 bump `?v=`，跑 `python3 scripts/check_seo.py`。
 4. **验收**：本机安装新包确认「关于」页版本号。
 

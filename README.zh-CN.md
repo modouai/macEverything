@@ -172,7 +172,7 @@ FSEvents 事件只是提示:daemon 收到后重读该目录、与索引 diff,始
 ┌────────────────────────────────────────────┐
 │ app · eframe/egui                          │
 │ floating bar · results window · tray       │
-│ hotkeys · autostart · in-app update        │
+│ hotkeys · autostart · in-app updates       │
 └──────────────────┬─────────────────────────┘
                    │ Unix socket · length-prefixed JSON
                    │ crates/protocol + crates/client

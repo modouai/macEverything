@@ -174,7 +174,7 @@ An FSEvents event is only a hint that something changed. The daemon re-reads tha
 ┌────────────────────────────────────────────┐
 │ app · eframe/egui                          │
 │ floating bar · results window · tray       │
-│ hotkeys · autostart · in-app update        │
+│ hotkeys · autostart · in-app updates       │
 └──────────────────┬─────────────────────────┘
                    │ Unix socket · length-prefixed JSON
                    │ crates/protocol + crates/client
