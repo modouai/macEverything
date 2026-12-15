@@ -361,6 +361,9 @@ pub struct PaletteState {
     /// 测试探针:最近一帧搜索框的 egui id(回填全选的端到端断言用;生产不编译)。
     #[cfg(test)]
     input_id_probe: Option<egui::Id>,
+    /// 测试探针:本帧面板内容 Ui 的 max_rect（钉住子控件不把内容区向左撑出面板）。
+    #[cfg(test)]
+    content_max_probe: Option<egui::Rect>,
     /// 已下发的**窗口**高度(`send_h` 记账 = 面板高 + `MASCOT_STRIP`;探针与测试读它)。
     last_h: Option<f32>,
     /// 面板高过渡:当前绘制高(面板高单位,含内边距与描边;窗口另加形象条)。
@@ -491,6 +494,8 @@ impl PaletteState {
             search_probe: None,
             #[cfg(test)]
             input_id_probe: None,
+            #[cfg(test)]
+            content_max_probe: None,
             last_h: None,
             anim_h: INITIAL_H,
             h_anim: None,
@@ -885,6 +890,8 @@ impl PaletteState {
         // 测试探针：搜索行关键矩形（生产构建不编译）。
         #[cfg(test)]
         let mut search_probe: Option<SearchRowProbe> = None;
+        #[cfg(test)]
+        let mut content_max_probe: Option<egui::Rect> = None;
         // 布局壳（三段：搜索行 / 结果区 / 页脚；各段自带内边距，壳本身不加）。
         // 填色描边归自绘背景，故 Frame 本体不带背景。
         let frame = egui::Frame::new()
@@ -1013,7 +1020,10 @@ impl PaletteState {
                                     content_right: badge_right.max(input_resp.rect.right()),
                                 });
                             }
-                            ui.add_space(tk::SEARCH_PAD_X); // 左端内边距
+                            // 左端内边距已由输入框宽度公式预留（icon 左缘即 SEARCH_PAD_X）；
+                            // 不再在 RTL 末尾 add_space：egui 会在图标后自动插入 item_spacing，
+                            // 再垫 20 会把光标推到 -SEARCH_GAP 并把内容 Ui 的 max_rect 撑出
+                            // 面板左缘（后续按 panel_w 排的提示条右缘因此缺 14pt）。
                             input_resp
                         },
                     )
@@ -1163,11 +1173,16 @@ impl PaletteState {
                         pal.text_secondary,
                     );
                 }
+                #[cfg(test)]
+                {
+                    content_max_probe = Some(ui.max_rect());
+                }
                 input_resp
             });
         #[cfg(test)]
         {
             self.search_probe = search_probe;
+            self.content_max_probe = content_max_probe;
         }
 
         if at_bottom {
@@ -3996,6 +4011,35 @@ mod tests {
             (st.natural_h - base).abs() < 0.5,
             "无提示条回到原高：got={}",
             st.natural_h
+        );
+    }
+
+    /// 面板内容区必须与面板等宽（0..panel_w）：搜索行等子控件不得把内容 Ui
+    /// 的 max_rect 撑出面板。曾因搜索行 RTL 末尾 add_space 多叠一个 item_spacing，
+    /// max_rect.min.x 变成 -14；提示条按 panel_w 从 -14 起排，右缘缺 14pt 露底。
+    #[test]
+    fn banner_keeps_panel_content_width_without_left_overflow() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        st.update_banner = Some("2.9.0".into());
+        for _ in 0..4 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let r = st.content_max_probe.expect("内容区探针已记录");
+        assert_eq!(r.min.x, 0.0, "内容区左缘被撑出面板: {r:?}");
+        assert_eq!(r.max.x, st.panel_w, "内容区右缘偏离面板: {r:?}");
+        // 去掉 RTL 末尾多余 add_space 后，搜索行左右内边距仍各为 SEARCH_PAD_X。
+        let p = st.search_probe.expect("搜索行探针已记录");
+        assert!((p.icon_left - (p.panel_left + tk::SEARCH_PAD_X)).abs() < 0.01);
+        assert!(
+            (p.button_rect.right() - (p.panel_left + st.panel_w - tk::SEARCH_PAD_X)).abs() < 0.01
         );
     }
 
