@@ -70,43 +70,49 @@
 **Files:**
 - 不改仓库代码；结论回填 `docs/superpowers/specs/2026-12-14-in-app-update-design.md` §13.2
 
-- [ ] **Step 1: 准备两个 Developer ID 签名包**
+> 在实现 worktree 内执行（`bundle.sh` 产物写入本 worktree 的 `release/`）；只读引用主仓库已有的正式产物时用主仓库绝对路径 `/Users/zhaoyh/project/macEverything/release/...`。测试会替换 `/Applications/macEverything.app`：先用 `ditto` 备份到 `/tmp/mce-backup.app`，结束（Step 5 之后）恢复。
+
+- [ ] **Step 1: 准备两个 Developer ID 签名包（旧 2.8.3 / 新 2.9.0）**
 
 ```bash
-cd /Users/zhaoyh/project/macEverything
-# 旧包：当前版本（2.8.3）的正式包直接可用
-ls -la release/macEverything-2.8.3.zip
-# 新包：临时把版本号改到 2.9.0 打一个签名包，再改回
-sed -i '' 's/^version = "2.8.3"/version = "2.9.0"/' Cargo.toml
-MACEEVERYTHING_SIGN_IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)" bash scripts/bundle.sh
-cp -R release/macEverything.app /tmp/mce-poc-new.app
-git checkout -- Cargo.toml
-cp -R release/macEverything.app /tmp/mce-poc-old.app   # 已还原 2.8.3，但仍带签名前的 ad-hoc? 否：下面两步重新组装两版
-
-# 重新组装两版干净包（先旧后新）
-bash scripts/bundle.sh && cp -R release/macEverything.app /tmp/mce-poc-old.app   # 2.8.3 ad-hoc 不行，必须 Developer ID 签名
-sed -i '' 's/^version = "2.8.3"/version = "2.9.0"/' Cargo.toml
+cd <worktree 根目录>
 SIGN="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)"
-MACEEVERYTHING_SIGN_IDENTITY="$SIGN" bash scripts/bundle.sh && cp -R release/macEverything.app /tmp/mce-poc-new.app
-git checkout -- Cargo.toml
+echo "签名身份: $SIGN"; test -n "$SIGN"
+
+# 旧包：当前版本（2.8.3）
 MACEEVERYTHING_SIGN_IDENTITY="$SIGN" bash scripts/bundle.sh
+rm -rf /tmp/mce-poc-old.app && ditto release/macEverything.app /tmp/mce-poc-old.app
+
+# 新包：临时升到 2.9.0，打完立刻还原 Cargo.toml
+sed -i '' 's/^version = "2.8.3"/version = "2.9.0"/' Cargo.toml
+MACEEVERYTHING_SIGN_IDENTITY="$SIGN" bash scripts/bundle.sh
+rm -rf /tmp/mce-poc-new.app && ditto release/macEverything.app /tmp/mce-poc-new.app
+git checkout -- Cargo.toml
 ```
 
-期望：两个目录都存在，`codesign -dv --verbose=2 /tmp/mce-poc-new.app 2>&1 | grep TeamIdentifier` 有值，`plutil -p /tmp/mce-poc-new.app/Contents/Info.plist | grep ShortVersion` 为 2.9.0，旧包为 2.8.3。
+期望：`codesign -dv --verbose=2 /tmp/mce-poc-new.app 2>&1 | grep TeamIdentifier` 有值；`plutil -p /tmp/mce-poc-new.app/Contents/Info.plist | grep ShortVersion` 为 2.9.0，旧包为 2.8.3；`git status --short` 仅剩本任务之后要提交的文档改动（Cargo.toml 已还原）。
 
-- [ ] **Step 2: 安装旧包并赋予两个权限**
+- [ ] **Step 2: 备份现有安装、安装旧包并准备权限**
 
 ```bash
+if [ -d /Applications/macEverything.app ] && [ ! -d /tmp/mce-backup.app ]; then
+  ditto /Applications/macEverything.app /tmp/mce-backup.app
+fi
+# 先停掉可能正在运行的旧 App 与引擎
+pkill -f '/Applications/macEverything.app/Contents/MacOS/macEverything-app' || true
+/Applications/macEverything.app/Contents/MacOS/macEverything stop || true
 rm -rf /Applications/macEverything.app
 ditto /tmp/mce-poc-old.app /Applications/macEverything.app
 open -g /Applications/macEverything.app
+sleep 2
+APP_PID=$(pgrep -f '/Applications/macEverything.app/Contents/MacOS/macEverything-app' | head -1); echo "APP_PID=$APP_PID"
 ```
 
-手工：在「系统设置 → 隐私与安全性 → 辅助功能」勾选 macEverything（供 TCC 保持验证）；确认登录项里已注册（首次启动自动注册 SMAppService）。
+记录基准状态（供 Step 4 对比）：在「系统设置 → 隐私与安全性 → 辅助功能」确认 macEverything 已勾选；无法自动勾选时停下来向控制者报告 NEEDS_CONTEXT（不要跳过或伪造）。登录项状态可先读取（`sfltool dumpbtm 2>/dev/null | grep -A3 -i maceverything`，无权限则记录为手工核对）。
 
 - [ ] **Step 3: 用 Python 模拟 helper 与原子交换**
 
-把以下脚本存为 `/tmp/mce-poc-swap.py`（放在独立目录运行，不经仓库）：
+把以下脚本存为 `/tmp/mce-poc-swap.py`（不在仓库内）：
 
 ```python
 #!/usr/bin/env python3
@@ -140,35 +146,48 @@ if rc == 0:
 执行：
 
 ```bash
-# 1) 停止引擎（等价于更新安装步骤；用手头 2.8.3 的 CLI）
+# 1) 停引擎（等价于更新安装步骤；用旧包的 CLI）
 /Applications/macEverything.app/Contents/MacOS/macEverything stop || true
-# 2) 把新包暂存到安装目录的隐藏名
+# 2) 新包暂存到安装目录的隐藏名
+rm -rf /Applications/.macEverything-incoming-poc.app
 ditto /tmp/mce-poc-new.app /Applications/.macEverything-incoming-poc.app
-# 3) 记录 App pid 后派生 helper
+# 3) 旧 App pid 后派生 helper
 APP_PID=$(pgrep -f '/Applications/macEverything.app/Contents/MacOS/macEverything-app' | head -1)
 nohup python3 /tmp/mce-poc-swap.py "$APP_PID" /Applications/.macEverything-incoming-poc.app /Applications/macEverything.app > /tmp/mce-poc-swap.log 2>&1 &
-# 4) 模拟 App 退出（托盘退出或 kill -TERM；正常路径是 eframe 退出）
-osascript -e 'tell application "System Events" to quit application "macEverything"'
-sleep 3
+# 4) 让旧 App 退出（优先 AppleScript 干净退出，失败再 TERM）
+osascript -e 'tell application "System Events" to quit application "macEverything"' 2>/dev/null \
+  || kill -TERM "$APP_PID"
+sleep 4
 cat /tmp/mce-poc-swap.log
 plutil -p /Applications/macEverything.app/Contents/Info.plist | grep ShortVersion
+pgrep -fl '/Applications/macEverything.app/Contents/MacOS/macEverything-app'
 ```
 
-期望：日志 `renameatx_np rc = 0`；`ShortVersion` 为 2.9.0；App 自动重新启动（菜单栏图标回来）；引擎由新 App 拉起（`macEverything status` 正常，索引直接加载）。
+期望：日志 `renameatx_np rc = 0`；`ShortVersion` 为 2.9.0；App 自动重新启动（新 pid）；引擎由新 App 拉起（`/Applications/macEverything.app/Contents/MacOS/macEverything status` 正常，索引直接加载）。
 
 - [ ] **Step 4: 记录验证结果**
 
 逐项确认并记下通过/失败：
 
-1. 新版本 App 已运行，`/Applications` 下无 `.macEverything-incoming-*` 残留。
-2. 登录项仍注册（系统设置 → 通用 → 登录项中仍是开启）。
-3. 辅助功能授权仍在（无需重新勾选，托盘/设置里保存面板助手不提示未授权）。
-4. daemon 是新包的（`ps -o command -p $(pgrep -f 'macEverything start' | head -1)` 当前可执行路径指向 `/Applications/macEverything.app/Contents/MacOS/macEverything`）。
-5. 若任一项失败：改用 `codesign --verify --strict` 等排查，并在设计 §9 写明替代方案（例如改由 helper 做两次 rename + 回滚）。
+1. 新版本 App 已运行（`plutil` 为 2.9.0），`/Applications` 下无 `.macEverything-incoming-*` 残留。
+2. 登录项仍注册（`sfltool dumpbtm` 可读则核对；否则记录「待人工确认」）。
+3. 辅助功能授权仍在：无需重新在系统设置勾选，App 内「实验 → 保存面板助手」不显示「需授权」（或有方式核对 TCC 状态则直接核对；否则记录「待人工确认」）。
+4. daemon 是新包的：`ps -o command -p $(pgrep -f 'macEverything start' | head -1)` 指向 `/Applications/macEverything.app/Contents/MacOS/macEverything`。
+5. 若任一项失败：改用 `codesign --verify --strict` 等排查，并在设计 §9 写明替代方案（例如改由 helper 做两次 rename + 回滚），报告中说明。
 
-- [ ] **Step 5: 结论回填设计并提交**
+- [ ] **Step 5: 恢复原安装、回填设计并提交**
 
-在设计 §13.2 的第 1 条后追加一行 `- 结论（日期）：…`（记录实测结果与任何偏差），然后：
+```bash
+/Applications/macEverything.app/Contents/MacOS/macEverything stop || true
+pkill -f '/Applications/macEverything.app/Contents/MacOS/macEverything-app' || true
+if [ -d /tmp/mce-backup.app ]; then
+  rm -rf /Applications/macEverything.app
+  ditto /tmp/mce-backup.app /Applications/macEverything.app
+  open -g /Applications/macEverything.app
+fi
+```
+
+在设计 §13.2 的第 1 条后追加一行 `- 结论（日期）：…`（记录实测结果、任何偏差与待人工确认项），然后：
 
 ```bash
 git add docs/superpowers/specs/2026-12-14-in-app-update-design.md
@@ -186,7 +205,10 @@ git -c user.name=modouai -c user.email="$(git config user.email)" commit -m "doc
 
 ```bash
 W=$(mktemp -d /tmp/mce-poc-zip.XXXXXX)
-ditto -x -k release/macEverything-2.8.3.zip "$W"
+# release/ 不入库：在实现 worktree 中读取主仓库已有的正式产物（只读）
+ZIP=/Users/zhaoyh/project/macEverything/release/macEverything-2.8.3.zip
+[ -f release/macEverything-2.8.3.zip ] && ZIP=release/macEverything-2.8.3.zip
+ditto -x -k "$ZIP" "$W"
 ls -la "$W"
 codesign --verify --strict --verbose=2 "$W/macEverything.app"
 codesign -dv --verbose=4 "$W/macEverything.app" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority'
