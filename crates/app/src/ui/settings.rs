@@ -1821,10 +1821,11 @@ fn apply_font_size(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, size: FontS
     }
     log::info!("设置字号 → {:?}(scale {:.2})", size, size.scale());
 
-    // 5. ROOT + 悬浮条 + 设置页全部重绘（两个窗口文字即时变化）。
+    // 5. ROOT + 悬浮条 + 设置页 + 更新窗口全部重绘（文字即时变化）。
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     ctx.request_repaint_of(crate::ui::palette_viewport_id());
     ctx.request_repaint_of(viewport_id());
+    ctx.request_repaint_of(super::update_window::viewport_id());
 }
 
 /// 自动检查开关：立即落共享态并写盘；失败仅内联留痕，不回退开关。
@@ -1924,7 +1925,7 @@ fn plan_language_change(
     (lang, file, error)
 }
 
-/// 语言即时生效：解析 → 全局切换 → 落盘（失败仅内联留痕）→ 重绘三窗 + 托盘刷新标记。
+/// 语言即时生效：解析 → 全局切换 → 落盘（失败仅内联留痕）→ 重绘各视口 + 托盘刷新标记。
 fn apply_language(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, setting: LanguageSetting) {
     let preferred = platform::preferred_languages().unwrap_or_else(|err| {
         log::warn!("读取系统语言失败,按简体中文: {err}");
@@ -1960,6 +1961,7 @@ fn apply_language(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, setting: Lan
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     ctx.request_repaint_of(crate::ui::palette_viewport_id());
     ctx.request_repaint_of(viewport_id());
+    ctx.request_repaint_of(super::update_window::viewport_id());
 }
 
 /// 自启开关即时生效：SMAppService 调用在锁外；按**操作后真实状态**落地。

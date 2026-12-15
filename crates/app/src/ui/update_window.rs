@@ -18,7 +18,9 @@ use crate::ui::update_tokens::{self, UpdatePalette};
 use crate::update::state::CloseResult;
 use crate::update::{self, UpdatePhase};
 
-use super::{apply_skip_version, idle, lock_shared, spawn_update_download, Shared};
+use super::{
+    apply_skip_version, idle, lock_shared, spawn_update_check, spawn_update_download, Shared,
+};
 
 pub const UPDATE_W: f32 = 520.0;
 pub const UPDATE_H: f32 = 500.0;
@@ -71,6 +73,7 @@ pub fn builder() -> egui::ViewportBuilder {
 enum WindowAction {
     Install,
     Retry,
+    Recheck,
     Cancel,
     Later,
     Skip(String),
@@ -387,10 +390,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             CloseResult::Refused => {
                 ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::CancelClose);
             }
-            CloseResult::Hide | CloseResult::Cancelled => {
-                ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
+            CloseResult::Hide | CloseResult::Cancelled => finish_hide(&ctx),
         }
     }
 
@@ -513,9 +513,8 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
     let pending = eligibility.is_none() && release.is_some();
     let notes_natural = (!newer.is_empty())
         .then(|| measure_notes_height(ui, newer, en, body.width() - NOTES_PAD_X * 2.0));
-    let warn = if pending {
-        None
-    } else {
+    // 告示只属于可用版本相；其他阶段不允许残留旧 release/eligibility 影响布局。
+    let warn = if matches!(&phase, UpdatePhase::Available { .. }) && !pending {
         blocked.map(|block| {
             let notice = update::install_block_text(block);
             ui.painter().layout(
@@ -525,12 +524,21 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                 body.width() - WARN_PAD_X * 2.0,
             )
         })
+    } else {
+        None
     };
     let state_h = match &phase {
         UpdatePhase::Downloading { .. } => PROGRESS_BLOCK_H,
-        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. } => STATUS_LINE_H,
-        UpdatePhase::DownloadFailed { .. } => STATUS_LINE_H,
-        _ => warn.as_ref().map_or(0.0, |g| g.size().y + WARN_PAD_Y * 2.0),
+        UpdatePhase::Verifying { .. }
+        | UpdatePhase::Installing { .. }
+        | UpdatePhase::DownloadFailed { .. }
+        | UpdatePhase::Checking
+        | UpdatePhase::Failed
+        | UpdatePhase::Idle
+        | UpdatePhase::UpToDate => STATUS_LINE_H,
+        UpdatePhase::Available { .. } => {
+            warn.as_ref().map_or(0.0, |g| g.size().y + WARN_PAD_Y * 2.0)
+        }
     };
     let layout = layout_vertical(body, HEADER_H, notes_natural, state_h);
 
@@ -784,7 +792,65 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
                 true,
             );
         }
-        _ => {
+        UpdatePhase::Checking => {
+            if let Some(state_rect) = layout.state {
+                ui.painter().text(
+                    egui::pos2(body.left(), state_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::s().update_status_checking,
+                    ui_font::id(12.0),
+                    pal.text_secondary,
+                );
+            }
+            let later_label = i18n::s().update_btn_later;
+            draw_buttons(
+                ui,
+                actions_y,
+                &[(later_label, BtnStyle::Soft, false, WindowAction::Later)],
+                true,
+            );
+        }
+        UpdatePhase::Failed => {
+            if let Some(state_rect) = layout.state {
+                ui.painter().text(
+                    egui::pos2(body.left(), state_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::s().update_status_failed,
+                    ui_font::id(12.0),
+                    up.error_text,
+                );
+            }
+            let later_label = i18n::s().update_btn_later;
+            let retry_label = i18n::s().update_btn_retry;
+            draw_buttons(
+                ui,
+                actions_y,
+                &[
+                    (retry_label, BtnStyle::Primary, false, WindowAction::Recheck),
+                    (later_label, BtnStyle::Soft, false, WindowAction::Later),
+                ],
+                true,
+            );
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate => {
+            if let Some(state_rect) = layout.state {
+                ui.painter().text(
+                    egui::pos2(body.left(), state_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::s().update_status_up_to_date,
+                    ui_font::id(12.0),
+                    pal.text_secondary,
+                );
+            }
+            let later_label = i18n::s().update_btn_later;
+            draw_buttons(
+                ui,
+                actions_y,
+                &[(later_label, BtnStyle::Soft, false, WindowAction::Later)],
+                true,
+            );
+        }
+        UpdatePhase::Available { .. } => {
             if pending {
                 // 资格判定尚未返回：三个按钮均禁用（设计 §4.2「待下载（资格判定中）」）。
                 let skip_label = i18n::s().update_btn_skip;
@@ -911,6 +977,7 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
 fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: WindowAction) {
     match action {
         WindowAction::Install | WindowAction::Retry => spawn_update_download(shared, ctx),
+        WindowAction::Recheck => spawn_update_check(shared, ctx),
         WindowAction::Cancel => {
             lock_shared(shared).update.cancel_download();
             ctx.request_repaint_of(viewport_id());
@@ -934,10 +1001,9 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Window
     }
 }
 
-/// 隐藏更新窗口（与设置窗 hide 同法）：置隐藏态 + Visible(false) + 缩窗定时器 +
-/// Dock 图标互查（根窗/设置窗仍可见时保留图标）。
-fn hide_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
-    lock_shared(shared).update.hide_window();
+/// 隐藏后的公共收尾：Visible(false) + 缩窗定时器 + Dock 图标互查 + 根帧重绘。
+/// 调用方负责先在共享态置 `window_open = false`（`hide_window` / `close_window` 已完成）。
+fn finish_hide(ctx: &egui::Context) {
     ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
     platform::schedule_surface_shrink();
     // 本函数自身正在隐藏更新窗口，故只需互查另外两扇主窗口（根窗/设置窗）。
@@ -945,6 +1011,12 @@ fn hide_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
         platform::set_dock_icon(false);
     }
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// 隐藏更新窗口（与设置窗 hide 同法）：置隐藏态后走公共收尾。
+fn hide_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    lock_shared(shared).update.hide_window();
+    finish_hide(ctx);
     log::info!("更新窗口隐藏(open=false)");
 }
 
