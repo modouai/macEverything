@@ -87,6 +87,9 @@ pub mod settings_tokens;
 pub mod settings_view;
 pub mod theme;
 pub mod tokens;
+mod update_bar;
+mod update_tokens;
+mod update_window;
 pub mod window_tokens;
 
 use eframe::egui;
@@ -442,8 +445,10 @@ fn handle_root_close_shortcut(ctx: &egui::Context) -> bool {
         crate::platform::quick_look_dismiss();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         platform::schedule_surface_shrink();
-        // 图标互查:设置窗口仍可见则保留(图标跟随「任一主窗口可见」)
-        if platform::settings_visible() != Some(true) {
+        // 图标互查:设置/更新窗口仍可见则保留(图标跟随「任一主窗口可见」)
+        if platform::settings_visible() != Some(true)
+            && platform::update_window_visible() != Some(true)
+        {
             platform::set_dock_icon(false);
         }
         true
@@ -506,12 +511,53 @@ fn open_settings(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     );
 }
 
+/// 打开更新窗口：置开窗态、触发资格判定（一次）、原生居中/置前。
+fn open_update_window(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let (was_open, center) = {
+        let mut s = lock_shared(shared);
+        let was_open = s.update.window_open();
+        let center = s.update.request_open();
+        (was_open, center)
+    };
+    if !was_open {
+        // 外观探测是原生调用:在共享锁外完成(锁纪律)，与设置窗同款；
+        // 隐藏期可能切过外观，开窗即补查。
+        let detected = theme::current_theme();
+        lock_shared(shared).theme.check_now_with(ctx, detected);
+    }
+    // Dock 图标跟随「任一主窗口可见」。
+    platform::set_dock_icon(true);
+    spawn_update_eligibility(shared, ctx);
+    if let Err(err) = platform::show_update_window(center) {
+        log::warn!("更新窗口原生定位/置前失败,退回 egui 命令:{err}");
+        ctx.send_viewport_cmd_to(
+            update_window::viewport_id(),
+            egui::ViewportCommand::Visible(true),
+        );
+        ctx.send_viewport_cmd_to(update_window::viewport_id(), egui::ViewportCommand::Focus);
+    }
+    ctx.request_repaint_of(update_window::viewport_id());
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    log::info!(
+        "打开更新窗口(此前{};{})",
+        if was_open { "已打开" } else { "隐藏" },
+        if center {
+            "首次居中"
+        } else {
+            "保持位置/置前"
+        }
+    );
+}
+
 /// 工作线程退出即叫帧：正常/panic/断连都让根帧 tick 一次（看门狗/断连路径不至于无人唤醒）。
 struct RepaintOnDrop(egui::Context);
 
 impl Drop for RepaintOnDrop {
     fn drop(&mut self) {
         self.0.request_repaint_of(egui::ViewportId::ROOT);
+        // 工作线程退出同时唤醒更新窗口（下载/校验/安装结果需立即反映到窗口；
+        // 窗口隐藏时其绘制入口有可见性早退，不破全隐零帧红线）。
+        self.0.request_repaint_of(update_window::viewport_id());
     }
 }
 
@@ -528,6 +574,7 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
     let ctx = ctx.clone();
     // 立即叫一帧：根帧 tick 后把托盘/设置切到「检查中…」，不必等网络结果。
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(update_window::viewport_id());
     let failure_ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("update-check".to_owned())
@@ -537,6 +584,7 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
             let outcome = update::fetch_and_evaluate();
             if tx.send(outcome).is_ok() {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(update_window::viewport_id());
             }
         });
     if let Err(err) = spawned {
@@ -545,7 +593,222 @@ pub(crate) fn spawn_update_check(shared: &Arc<Mutex<Shared>>, ctx: &egui::Contex
         guard.update.spawn_failed(err.to_string());
         drop(guard);
         failure_ctx.request_repaint_of(egui::ViewportId::ROOT);
+        failure_ctx.request_repaint_of(update_window::viewport_id());
     }
+}
+
+/// 更新缓存根目录（`~/Library/Caches/macEverything/updates`）。
+pub(crate) fn update_updates_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home {
+        Some(home) => update::install::updates_dir(&home),
+        None => std::env::temp_dir().join("maceverything-updates"),
+    }
+}
+
+/// 跳过某版本：写共享态 + 落盘 settings.toml；写盘失败回滚内存态只记日志。
+pub(crate) fn apply_skip_version(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, version: &str) {
+    log::info!("跳过版本 v{version}");
+    let (data_dir, file, settings_open, update_open, prev_update, prev_file) = {
+        let mut s = lock_shared(shared);
+        let prev_update = s.update.skipped_version().map(str::to_owned);
+        let prev_file = s.settings.file.skipped_version.clone();
+        s.update.set_skipped_version(Some(version.to_owned()));
+        s.settings.file.skipped_version = Some(version.to_owned());
+        (
+            s.settings.data_dir.clone(),
+            s.settings.file.clone(),
+            s.settings.open,
+            s.update.window_open(),
+            prev_update,
+            prev_file,
+        )
+    };
+    if let Err(err) = crate::settings::save(&data_dir, &file) {
+        log::warn!("跳过版本写盘失败: {err}");
+        let mut s = lock_shared(shared);
+        s.update.set_skipped_version(prev_update);
+        s.settings.file.skipped_version = prev_file;
+    }
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(palette_viewport_id());
+    if settings_open {
+        ctx.request_repaint_of(settings::viewport_id());
+    }
+    if update_open {
+        ctx.request_repaint_of(update_window::viewport_id());
+    }
+}
+
+/// 资格判定是否在途（并发 `open_update_window` 调用去重；worker 退出/panic 由 guard 复位）。
+static ELIGIBILITY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 资格判定 worker 退出（含 panic）时复位在途标志。
+struct EligibilityRunningGuard {
+    armed: bool,
+}
+
+impl Drop for EligibilityRunningGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 资格判定工作线程：只对已发现且带安装包的版本执行一次。
+pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let (size, version) = {
+        let s = lock_shared(shared);
+        if !s.update.needs_eligibility() {
+            return;
+        }
+        let Some(release) = s.update.release() else {
+            return;
+        };
+        (release.target.size, release.target.version.clone())
+    };
+    if ELIGIBILITY_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let shared_worker = Arc::clone(shared);
+    let ctx_worker = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-eligibility".to_owned())
+        .spawn(move || {
+            let mut running = EligibilityRunningGuard { armed: true };
+            let _repaint = RepaintOnDrop(ctx_worker.clone());
+            let mut size = size;
+            let mut version = version;
+            loop {
+                let result = match platform::current_bundle_path() {
+                    None => Err(update::install::InstallBlock::NoBundle),
+                    Some(bundle) => {
+                        let signed = platform::is_developer_id_signed_self();
+                        update::install::evaluate(&update::install::SystemFs, &bundle, signed, size)
+                    }
+                };
+                let next = {
+                    let mut s = lock_shared(&shared_worker);
+                    // 丢弃针对旧版本的迟到结果（检查可能已切换到更新的版本）。
+                    if s.update.release().map(|r| r.target.version.as_str())
+                        == Some(version.as_str())
+                    {
+                        s.update.set_eligibility(result);
+                    }
+                    // 结果写入/丢弃后重新核对：若期间发现了新版本，补算新版本资格。
+                    if s.update.needs_eligibility() {
+                        s.update
+                            .release()
+                            .map(|r| (r.target.size, r.target.version.clone()))
+                    } else {
+                        // 在共享锁内释放在途标志（并解除 Drop 守卫）：若解锁后新的
+                        // spawn_update_eligibility 已在锁内看到 needs_eligibility=true，
+                        // 它随后的 compare_exchange 会成功；避免「旧 worker 已判无需补算、
+                        // 新调用却见标志仍为 true 而放弃」导致资格永久缺失的竞态。
+                        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+                        running.armed = false;
+                        None
+                    }
+                };
+                match next {
+                    Some((next_size, next_version)) => {
+                        size = next_size;
+                        version = next_version;
+                    }
+                    None => break,
+                }
+            }
+            ctx_worker.request_repaint_of(egui::ViewportId::ROOT);
+            ctx_worker.request_repaint_of(update_window::viewport_id());
+        });
+    if let Err(err) = spawned {
+        log::warn!("资格判定线程启动失败: {err}");
+        ELIGIBILITY_RUNNING.store(false, Ordering::SeqCst);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
+    }
+}
+
+/// 开始下载并安装（调用方须已确认可安装）：所有阻塞操作在 `update-install` 线程。
+pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let Some((job, id, tx, cancel)) = prepare_install_job(shared) else {
+        // 组装失败（状态已回滚/未变更）：仍唤醒更新窗口与根帧刷回当前态。
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
+        return;
+    };
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    ctx.request_repaint_of(update_window::viewport_id());
+    let ctx_worker = ctx.clone();
+    let notify_ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("update-install".to_owned())
+        .spawn(move || {
+            let _repaint = RepaintOnDrop(ctx_worker.clone());
+            update::worker::run(job, id, tx, cancel, move || {
+                notify_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                notify_ctx.request_repaint_of(update_window::viewport_id());
+            });
+        });
+    if let Err(err) = spawned {
+        lock_shared(shared)
+            .update
+            .install_thread_spawn_failed(&err.to_string());
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(update_window::viewport_id());
+    }
+}
+
+/// 组装安装任务的输入并转入下载态；任何构造失败都会回滚状态。
+/// 锁只覆盖状态读写与 `begin_download`，平台查询都在锁外。
+fn prepare_install_job(
+    shared: &Arc<Mutex<Shared>>,
+) -> Option<(
+    update::worker::InstallJob,
+    u64,
+    Sender<update::UpdateEvent>,
+    Arc<AtomicBool>,
+)> {
+    let (release, id, tx, cancel, data_dir) = {
+        let mut s = lock_shared(shared);
+        let Some(release) = s.update.release().map(|r| r.target.clone()) else {
+            log::warn!("开始更新:缺少安装包信息,忽略");
+            return None;
+        };
+        let (id, tx, cancel) = match s.update.begin_download() {
+            Some(job) => job,
+            None => {
+                log::info!("开始更新:当前状态不可开始下载,忽略");
+                return None;
+            }
+        };
+        (release, id, tx, cancel, s.settings.data_dir.clone())
+    };
+    let Some(bundle) = platform::current_bundle_path() else {
+        log::warn!("开始更新:取不到当前 bundle 路径");
+        lock_shared(shared).update.cancel_download();
+        return None;
+    };
+    let Some(incoming) = update::install::incoming_path(&bundle, std::process::id()) else {
+        log::warn!("开始更新:无法计算 incoming 路径");
+        lock_shared(shared).update.cancel_download();
+        return None;
+    };
+    let updates_dir = update_updates_dir();
+    let job = update::worker::InstallJob {
+        release,
+        bundle,
+        incoming,
+        log_path: updates_dir.join("install.log"),
+        updates_dir,
+        expected_host: update::host_of(&update::manifest_url()).unwrap_or_default(),
+        paths: client::DaemonPaths { data_dir },
+    };
+    Some((job, id, tx, cancel))
 }
 
 /// 打开完整窗口(托盘「打开完整窗口」/「缺口面板」/⌥⇧F 直达共用):
@@ -979,6 +1242,7 @@ impl App {
         let hotkey_note = hotkey.note().cloned();
         // 自动检查更新（默认开启）：先记账再移动 settings_file。
         let auto_update = settings_file.check_updates;
+        let skipped_version = settings_file.skipped_version.clone();
         // 保存面板助手:开关开且未授权 → 提示一次(仅 log + 托盘项,不弹窗;
         // design §3.2;托盘菜单项由 tray::install 在本调用前按同一条件挂载)。
         let panel_assist_trusted = crate::platform::panel_assist_trusted();
@@ -1006,7 +1270,7 @@ impl App {
                 hotkey_snapshot,
             ),
             theme: theme::ThemeFollow::new(theme, theme::CHECK_INTERVAL),
-            update: update::UpdateState::new(),
+            update: update::UpdateState::new(skipped_version),
             palette_visible: false, // 启动隐藏(产品形态:四窗皆隐,仅菜单栏图标)
             overlay: overlay::OverlayState::new(cc.egui_ctx.clone(), paths.clone()),
             panel_assist_enabled,
@@ -1481,6 +1745,16 @@ impl App {
         results_open(&self.shared, ctx);
     }
 
+    /// 干净退出路径(托盘「退出」与更新安装完成共用):补写最终窗口尺寸、置
+    /// quitting 放行根窗关闭 → eframe 收尾 → on_exit 还原窗口类;`std::process::exit`
+    /// 会跳过 on_exit,platform/mac.rs 的改类还原是干净退出的必要步骤,故不用。
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        self.window_size.flush(&self.paths.data_dir);
+        self.quitting = true;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     /// 消费托盘动作(Task 16):泵线程已为本帧请求 ROOT 重绘(与热键同模式,见 tray.rs)。
     /// 返回本帧是否消费了「开机自启」切换(供设置页同步标记仲裁)。
     fn drain_tray(&mut self, ctx: &egui::Context) -> bool {
@@ -1523,14 +1797,16 @@ impl App {
                 TrayMsg::UpdateAction => {
                     let phase = { self.shared().update.phase().clone() };
                     match phase {
-                        UpdatePhase::Available { .. } => {
-                            log::info!("托盘:打开下载页");
-                            if let Err(err) = update::open_download_page() {
-                                log::warn!("打开下载页失败: {err}");
-                            }
+                        UpdatePhase::Available { .. }
+                        | UpdatePhase::DownloadFailed { .. }
+                        | UpdatePhase::Downloading { .. } => {
+                            log::info!("托盘:打开更新窗口");
+                            open_update_window(&self.shared, ctx);
                         }
-                        UpdatePhase::Checking => {
-                            log::debug!("托盘:检查进行中,忽略重复点击");
+                        UpdatePhase::Checking
+                        | UpdatePhase::Verifying { .. }
+                        | UpdatePhase::Installing { .. } => {
+                            log::debug!("托盘:更新检查或安装进行中,忽略点击");
                         }
                         _ => {
                             log::info!("托盘:检查更新");
@@ -1588,16 +1864,24 @@ impl App {
                     }
                 }
                 TrayMsg::Quit => {
+                    // 校验/安装中与更新窗口关闭锁一致：拒绝退出，避免跳过 worker 清理
+                    // 留下停摆引擎/残留 incoming（安装完成时走 exit_for_update 的独立路径）。
+                    let phase = self.shared().update.phase().clone();
+                    if matches!(
+                        phase,
+                        UpdatePhase::Verifying { .. } | UpdatePhase::Installing { .. }
+                    ) {
+                        log::warn!("托盘:更新校验/安装中,拒绝退出");
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        continue;
+                    }
                     // 退出只退 App,引擎常驻(product §5)。走 dev 退出按钮同一条干净
                     // 退出路径(置 quitting 放行根窗关闭 → eframe 收尾 → on_exit 还原
                     // 窗口类;`std::process::exit` 会跳过 on_exit,platform/mac.rs 的
                     // 改类还原是干净退出的必要步骤,故不用)。
                     // 退出前把 400ms 限频窗内未落盘的最终尺寸补写(on_exit 兜底同一动作)。
-                    self.window_size.flush(&self.paths.data_dir);
                     log::info!("托盘:退出 App(引擎常驻)");
-                    self.quitting = true;
-                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    self.begin_quit(ctx);
                 }
                 TrayMsg::LaunchEngine => {
                     // 状态项仅在未运行时可点(tray.rs engine_launchable);拉起阻塞
@@ -1973,20 +2257,41 @@ impl eframe::App for App {
         self.drain_navigate_results(ctx);
         self.drain_panel_events(ctx);
 
-        // 发现新版本：非阻塞收结果/看门狗；变化时唤醒设置页；托盘条目每帧同步。
-        let (phase, changed, settings_open) = {
+        // 发现新版本：非阻塞收结果/看门狗；变化时唤醒设置页/更新窗口；托盘条目每帧同步。
+        let (phase, changed, settings_open, update_open) = {
             let mut s = self.shared();
             let changed = s.update.tick();
-            (s.update.phase().clone(), changed, s.settings.open)
+            (
+                s.update.phase().clone(),
+                changed,
+                s.settings.open,
+                s.update.window_open(),
+            )
         };
+        if matches!(phase, UpdatePhase::Downloading { .. }) {
+            // 下载期 100ms 轮询：tick 收进度事件并唤醒更新窗口重绘。仅活跃下载期
+            // 排帧，其余（含全隐藏期）仍保持零帧红线。
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if changed {
             log::info!("更新状态: {phase:?}");
             if settings_open {
                 ctx.request_repaint_of(settings::viewport_id());
             }
+            if update_open {
+                ctx.request_repaint_of(update_window::viewport_id());
+                // 新版本发现/切换后补资格判定（已在途/已判定时内部去重）。
+                spawn_update_eligibility(&self.shared, ctx);
+            }
         }
         if let Some(tray) = &mut self.tray {
             tray.sync_update(phase);
+        }
+        // 安装完成：走托盘退出同一条干净退出路径（工作线程已完成原子交换）。
+        let exit_for_update = self.shared().update.take_exit_requested();
+        if exit_for_update {
+            log::info!("更新:安装完成,退出 App 以重新启动");
+            self.begin_quit(ctx);
         }
 
         // 完整窗口(Task 17):结果会话推进——防抖到期发查询、收两路回投。
@@ -2139,8 +2444,10 @@ impl eframe::App for App {
                 platform::quick_look_dismiss();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 platform::schedule_surface_shrink();
-                // 图标互查:设置窗口仍可见则保留
-                if platform::settings_visible() != Some(true) {
+                // 图标互查:设置/更新窗口仍可见则保留
+                if platform::settings_visible() != Some(true)
+                    && platform::update_window_visible() != Some(true)
+                {
                     platform::set_dock_icon(false);
                 }
             }
@@ -2156,8 +2463,14 @@ impl eframe::App for App {
         if platform::root_visible() != Some(false) {
             let mut s = self.shared();
             let Shared {
-                palette, results, ..
+                palette,
+                results,
+                update,
+                ..
             } = &mut *s;
+            let banner = update.hint_version().map(str::to_owned);
+            palette.update_banner = banner.clone();
+            results.update_banner = banner;
             results.draw(ui, frame, palette.icons_mut());
         }
 
@@ -2166,6 +2479,14 @@ impl eframe::App for App {
         if settings_requested {
             log::info!("齿轮:打开设置窗口");
             open_settings(&self.shared, &ctx);
+        }
+        let update_requested = self.shared().results.take_update_request();
+        if update_requested {
+            log::info!("标题栏更新胶囊:打开更新窗口");
+            open_update_window(&self.shared, &ctx);
+        }
+        if let Some(version) = self.shared().results.take_update_skip_request() {
+            apply_skip_version(&self.shared, &ctx, &version);
         }
 
         // 悬浮条第二视口:常驻注册(deferred;隐藏不销毁,L1/L2 选路 A)。
@@ -2183,6 +2504,14 @@ impl eframe::App for App {
             settings::viewport_id(),
             settings::builder(),
             move |ui, _class| settings::draw(ui, &shared),
+        );
+
+        // 更新窗口第五视口:常驻注册(deferred;与设置同模式,隐藏走 Visible(false))。
+        let shared = Arc::clone(&self.shared);
+        ctx.show_viewport_deferred(
+            update_window::viewport_id(),
+            update_window::builder(),
+            move |ui, _class| update_window::draw(ui, &shared),
         );
 
         // 保存面板目录助手浮层第四视口:常驻注册(deferred;隐藏不销毁)。
@@ -2249,6 +2578,9 @@ fn draw_palette(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         send_palette_hide(&ctx, "视口关闭请求");
     }
 
+    // 下沿更新提示条：仅 Available 且未被跳过时显示。
+    let banner = s.update.hint_version().map(str::to_owned);
+    s.palette.update_banner = banner;
     let action = s.palette.draw(ui);
     match action {
         Some(palette::Action::Hide) => {
@@ -2256,6 +2588,29 @@ fn draw_palette(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             // (egui 命令只入队列、无 AppKit 调用,持锁安全)。
             hide_palette_state(&mut s);
             send_palette_hide(&ctx, "Esc/打开成功/失焦");
+        }
+        Some(palette::Action::UpdateOpen) => {
+            log::info!("悬浮条:点击更新提示条,打开更新窗口");
+            hide_palette_state(&mut s);
+            // send_palette_hide 内已调用 platform::hide_blur()，无需重复 sync_blur。
+            send_palette_hide(&ctx, "打开更新窗口");
+            drop(s);
+            open_update_window(shared, &ctx);
+            return;
+        }
+        Some(palette::Action::UpdateSkip(version)) => {
+            let visible_h = s.palette.visible_panel_h();
+            drop(s);
+            lock_shared(shared).palette.request_input_focus();
+            apply_skip_version(shared, &ctx, &version);
+            // 本分支提前 return，补做帧尾垫窗同步（面板仍可见）。
+            platform::sync_blur(
+                true,
+                palette::PANEL_RADIUS_F64,
+                palette::MASCOT_STRIP as f64,
+                visible_h as f64,
+            );
+            return;
         }
         Some(palette::Action::FullWindow) => {
             // ⌥↵:查询词灌入完整窗口并立即查询(空词 = 清空态开窗);随后聚焦 + 补查状态。

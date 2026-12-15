@@ -10,11 +10,43 @@ pub fn update_available(version: &str) -> String {
     }
 }
 
-/// "有新版本 v2.4.0 — 前往下载" / "Version 2.4.0 Available — Download"。
+/// "有新版本 v2.9.0 — 立即更新" / "Version 2.9.0 Available — Update Now"。
 pub fn tray_update_available(version: &str) -> String {
     match lang() {
-        Lang::ZhHans => format!("有新版本 v{version} — 前往下载"),
-        Lang::En => format!("Version {version} Available — Download"),
+        Lang::ZhHans => format!("有新版本 v{version} — 立即更新"),
+        Lang::En => format!("Version {version} Available — Update Now"),
+    }
+}
+
+/// "正在下载更新 47%" / "Downloading update 47%"。
+pub fn update_status_downloading(received: u64, total: u64) -> String {
+    let pct = received
+        .saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(0)
+        .min(100);
+    match lang() {
+        Lang::ZhHans => format!("正在下载更新 {pct}%"),
+        Lang::En => format!("Downloading update {pct}%"),
+    }
+}
+
+/// "正在下载 8.2 / 17.5 MiB" / "Downloading 8.2 / 17.5 MiB"。
+pub fn download_progress_bytes(received: u64, total: u64) -> String {
+    let fmt = |b: u64| format!("{:.1}", b as f64 / (1024.0 * 1024.0));
+    match lang() {
+        Lang::ZhHans => format!("正在下载 {} / {} MiB", fmt(received), fmt(total)),
+        Lang::En => format!("Downloading {} / {} MiB", fmt(received), fmt(total)),
+    }
+}
+
+/// "2026-12-20 · 17.5 MiB"；`date` 为空时只显示大小。
+pub fn release_meta(date: &str, size: u64) -> String {
+    let mib = format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0));
+    if date.is_empty() {
+        mib
+    } else {
+        format!("{date} · {mib}")
     }
 }
 
@@ -183,14 +215,31 @@ mod tests {
     fn update_strings_format_in_both_languages() {
         with_lang(Lang::ZhHans, || {
             assert_eq!(update_available("2.4.0"), "发现新版本 v2.4.0");
-            assert_eq!(tray_update_available("2.4.0"), "有新版本 v2.4.0 — 前往下载");
+            assert_eq!(tray_update_available("2.4.0"), "有新版本 v2.4.0 — 立即更新");
+            assert_eq!(update_status_downloading(470, 1000), "正在下载更新 47%");
+            assert_eq!(download_progress_bytes(0, 0), "正在下载 0.0 / 0.0 MiB");
+            assert_eq!(
+                release_meta("2026-12-20", 18329896),
+                "2026-12-20 · 17.5 MiB"
+            );
+            assert_eq!(release_meta("", 1024), "0.0 MiB");
         });
         with_lang(Lang::En, || {
             assert_eq!(update_available("2.4.0"), "Version 2.4.0 is available");
             assert_eq!(
                 tray_update_available("2.4.0"),
-                "Version 2.4.0 Available — Download"
+                "Version 2.4.0 Available — Update Now"
             );
+            assert_eq!(
+                update_status_downloading(470, 1000),
+                "Downloading update 47%"
+            );
+            assert_eq!(download_progress_bytes(0, 0), "Downloading 0.0 / 0.0 MiB");
+            assert_eq!(
+                release_meta("2026-12-20", 18329896),
+                "2026-12-20 · 17.5 MiB"
+            );
+            assert_eq!(release_meta("", 1024), "0.0 MiB");
         });
     }
 }

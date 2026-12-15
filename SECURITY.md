@@ -22,4 +22,4 @@
 ## 已知设计说明
 
 - 索引保存在本机 `~/Library/Application Support/macEverything/`，不上传
-- 应用唯一的联网行为是检查新版本（读取 `version.json`）
+- 应用联网只有两件事：检查新版本（读取 `version.json`）与用户点击更新后下载安装包；下载的安装包在安装前校验 SHA-256 与代码签名（须与当前应用同一 Team ID）

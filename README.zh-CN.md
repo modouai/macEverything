@@ -25,6 +25,7 @@ macEverything 自建索引、不走 Spotlight:Spotlight 静默搜不到的目录
 - **悬浮条(⌥Space)**:跨全屏应用上方可唤起,输入即搜,键盘全操作
 - **完整结果窗口(⌥⇧F)**:可排序、多选、原生右键菜单、Quick Look
 - **目录助手(实验)**:其他应用弹出保存或打开面板时,旁边浮出目录搜索框,↵ 即让面板跳到该目录(默认关闭;需「设备控制和数据访问」权限)
+- **应用内更新**:发现新版本后在悬浮条与完整窗口提示,一键下载安装并重启
 - **双语界面**:简体中文 / English,默认跟随系统
 
 ## 悬浮条(⌥Space)
@@ -171,7 +172,7 @@ FSEvents 事件只是提示:daemon 收到后重读该目录、与索引 diff,始
 ┌────────────────────────────────────────────┐
 │ app · eframe/egui                          │
 │ floating bar · results window · tray       │
-│ hotkeys · autostart · update check         │
+│ hotkeys · autostart · in-app updates       │
 └──────────────────┬─────────────────────────┘
                    │ Unix socket · length-prefixed JSON
                    │ crates/protocol + crates/client
@@ -192,7 +193,7 @@ FSEvents 事件只是提示:daemon 收到后重读该目录、与索引 diff,始
 | `protocol` | 协议契约:消息、编解码、校验、版本 |
 | `client` | 连接、按需 `stat`、离线降级、状态常量 |
 | `cli` | daemon 宿主 + `start/stop/query/status/exclude`(支持 `--json`) |
-| `app` | GUI:悬浮条、结果窗口、托盘、热键、开机自启、检查更新、目录助手 |
+| `app` | GUI:悬浮条、结果窗口、托盘、热键、开机自启、应用内更新、目录助手 |
 
 ## 开发者
 
@@ -227,7 +228,7 @@ crates/
 ├── protocol/  协议契约(消息、编解码、校验、版本)
 ├── client/    连接 · 按需 stat · 离线降级
 ├── cli/       daemon + start/stop/query/status/exclude(支持 --json)
-└── app/       eframe/egui 界面 · 托盘 · 热键 · 开机自启 · 检查更新
+└── app/       eframe/egui 界面 · 托盘 · 热键 · 开机自启 · 应用内更新
 docs/          架构 · 使用 · 开发 · 规格
 scripts/       打包 · 发布 · 基准 · 对拍 · 内存观测
 ```

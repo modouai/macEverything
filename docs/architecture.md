@@ -33,6 +33,8 @@ macEverything 的引擎架构:自建全盘文件名索引,不走 Spotlight。本
 | `cli` | 引擎宿主与命令行 | daemon(宿主)/ args(参数解析·排序换算·数据目录优先级)/ json(--json 输出)/ main |
 | `app` | 图形界面(GUI,v2.0) | main(启动编排)/ session(查询会话)/ ui(双视口)/ platform(平台补丁)/ hotkey / tray / autostart / single_instance / engine_launcher / cli_install(命令行工具安装) |
 
+应用内更新:`update/`(清单 v2、状态机、安装资格、worker) + `platform/mac_update.rs`(下载、SHA-256、签名校验、原子交换) + `ui/update_window.rs`;发现新版本后在悬浮条下沿与完整窗口标题栏提示,下载校验后原子换包并重启。
+
 ## 六大设计决策(实现态摘要)
 
 ### 1. 扁平索引 + 双名称池

@@ -42,6 +42,8 @@ use crate::ui::font as ui_font;
 use crate::ui::icons;
 use crate::ui::mascot;
 use crate::ui::tokens as tk;
+use crate::ui::update_bar;
+use crate::ui::update_tokens;
 use client::{DaemonPaths, StatusOutcome};
 use protocol::HitEntry;
 
@@ -275,6 +277,10 @@ pub enum Action {
     Hide,
     /// ⌥↵:打开完整窗口并带当前查询词(上层消费 `full_window_request` → `ResultsState::set_query`)。
     FullWindow,
+    /// 点击下沿更新提示条（非 × 区域）：打开更新窗口。
+    UpdateOpen,
+    /// 点击提示条 ×：跳过该版本。
+    UpdateSkip(String),
 }
 
 /// headless 测试探针:搜索行关键矩形(输入/图标左缘、角标 chip 宽、面板左缘/顶边)。
@@ -298,6 +304,8 @@ struct SearchRowProbe {
 pub struct PaletteState {
     pub session: Session,
     pub input: String,
+    /// 下沿更新提示条显示的版本号（`None` = 不显示；每帧由 `draw_palette` 写入）。
+    pub update_banner: Option<String>,
     pub results: Vec<HitEntry>,
     pub selected: usize,
     pub total: u32,
@@ -353,6 +361,9 @@ pub struct PaletteState {
     /// 测试探针:最近一帧搜索框的 egui id(回填全选的端到端断言用;生产不编译)。
     #[cfg(test)]
     input_id_probe: Option<egui::Id>,
+    /// 测试探针:本帧面板内容 Ui 的 max_rect（钉住子控件不把内容区向左撑出面板）。
+    #[cfg(test)]
+    content_max_probe: Option<egui::Rect>,
     /// 已下发的**窗口**高度(`send_h` 记账 = 面板高 + `MASCOT_STRIP`;探针与测试读它)。
     last_h: Option<f32>,
     /// 面板高过渡:当前绘制高(面板高单位,含内边距与描边;窗口另加形象条)。
@@ -451,6 +462,7 @@ impl PaletteState {
         Self {
             session: Session::new(DEBOUNCE),
             input: String::new(),
+            update_banner: None,
             results: Vec::new(),
             selected: 0,
             total: 0,
@@ -482,6 +494,8 @@ impl PaletteState {
             search_probe: None,
             #[cfg(test)]
             input_id_probe: None,
+            #[cfg(test)]
+            content_max_probe: None,
             last_h: None,
             anim_h: INITIAL_H,
             h_anim: None,
@@ -505,6 +519,13 @@ impl PaletteState {
     /// 本帧可见面板高（draw 的 `clip_h` 快照；平台垫窗按它裁磨砂）。
     pub fn visible_panel_h(&self) -> f32 {
         self.visible_panel_h
+    }
+
+    /// 请求下一帧把输入焦点还给搜索框（点击提示条 × 后 egui 默认点击失焦会
+    /// 夺走焦点；复用唤起首帧的 `needs_focus` 机制）。
+    pub fn request_input_focus(&mut self) {
+        self.needs_focus = true;
+        self.ctx.request_repaint_of(self.viewport);
     }
 
     /// 结果行图标缓存（完整窗口共用同一份：UTI 纹理键与悬浮条一致，
@@ -865,9 +886,12 @@ impl PaletteState {
         let mut at_bottom = false;
         // 本帧「打开完整窗口」按钮被点击（画完在动作段消费）。
         let mut btn_full = false;
+        let mut banner_action: Option<update_bar::BannerAction> = None;
         // 测试探针：搜索行关键矩形（生产构建不编译）。
         #[cfg(test)]
         let mut search_probe: Option<SearchRowProbe> = None;
+        #[cfg(test)]
+        let mut content_max_probe: Option<egui::Rect> = None;
         // 布局壳（三段：搜索行 / 结果区 / 页脚；各段自带内边距，壳本身不加）。
         // 填色描边归自绘背景，故 Frame 本体不带背景。
         let frame = egui::Frame::new()
@@ -996,7 +1020,10 @@ impl PaletteState {
                                     content_right: badge_right.max(input_resp.rect.right()),
                                 });
                             }
-                            ui.add_space(tk::SEARCH_PAD_X); // 左端内边距
+                            // 左端内边距已由输入框宽度公式预留（icon 左缘即 SEARCH_PAD_X）；
+                            // 不再在 RTL 末尾 add_space：egui 会在图标后自动插入 item_spacing，
+                            // 再垫 20 会把光标推到 -SEARCH_GAP 并把内容 Ui 的 max_rect 撑出
+                            // 面板左缘（后续按 panel_w 排的提示条右缘因此缺 14pt）。
                             input_resp
                         },
                     )
@@ -1122,11 +1149,40 @@ impl PaletteState {
                 ui.add_space(tk::DIVIDER_H);
                 // —— 页脚（高 38）——
                 draw_footer(ui, has_query, total, &t);
+                // —— 更新提示条（面板下沿、最底一条，高 36；页脚下方）——
+                if let Some(version) = self.update_banner.clone() {
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            sep.min,
+                            egui::vec2(panel_w - 2.0, tk::DIVIDER_H),
+                        ),
+                        0,
+                        t.divider,
+                    );
+                    ui.add_space(tk::DIVIDER_H);
+                    let up = update_tokens::palette(ui.visuals().dark_mode);
+                    let pal = crate::ui::settings_tokens::palette(ui.visuals().dark_mode);
+                    banner_action = update_bar::draw_palette_banner(
+                        ui,
+                        panel_w,
+                        &version,
+                        &up,
+                        pal.text_primary,
+                        pal.control_fill,
+                        pal.text_secondary,
+                    );
+                }
+                #[cfg(test)]
+                {
+                    content_max_probe = Some(ui.max_rect());
+                }
                 input_resp
             });
         #[cfg(test)]
         {
             self.search_probe = search_probe;
+            self.content_max_probe = content_max_probe;
         }
 
         if at_bottom {
@@ -1361,6 +1417,17 @@ impl PaletteState {
                 action = self.open_selected(false);
             }
             self.pending_row_open = false;
+        }
+
+        // 提示条动作优先级低于键位动作（同帧两者都有时按用户最后一次意图取键位）。
+        if action.is_none() {
+            match banner_action {
+                Some(update_bar::BannerAction::Open) => action = Some(Action::UpdateOpen),
+                Some(update_bar::BannerAction::Skip(version)) => {
+                    action = Some(Action::UpdateSkip(version))
+                }
+                None => {}
+            }
         }
 
         // —— 失焦隐藏 + 切 Space 豁免(product §1 键位表 2026-10-16 定)——
@@ -3910,5 +3977,156 @@ mod tests {
                 "点击第 {row} 行（x={x}, 行内 y={dy}）应选中该行"
             );
         }
+    }
+
+    /// 下沿提示条：有 banner 时面板自然高恰好增加「分隔线 1 + 提示条 36」。
+    #[test]
+    fn update_banner_adds_bottom_strip_to_panel_height() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        for _ in 0..2 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let base = st.natural_h;
+        assert_eq!(base, 176.0, "空态自然高 176");
+
+        st.update_banner = Some("2.9.0".into());
+        probe_frame(&ctx, &mut st, vec![]);
+        assert!(
+            (st.natural_h - (base + 1.0 + update_bar::BAR_H)).abs() < 0.5,
+            "有提示条时自然高 +37：base={base} got={}",
+            st.natural_h
+        );
+
+        st.update_banner = None;
+        probe_frame(&ctx, &mut st, vec![]);
+        assert!(
+            (st.natural_h - base).abs() < 0.5,
+            "无提示条回到原高：got={}",
+            st.natural_h
+        );
+    }
+
+    /// 面板内容区必须与面板等宽（0..panel_w）：搜索行等子控件不得把内容 Ui
+    /// 的 max_rect 撑出面板。曾因搜索行 RTL 末尾 add_space 多叠一个 item_spacing，
+    /// max_rect.min.x 变成 -14；提示条按 panel_w 从 -14 起排，右缘缺 14pt 露底。
+    #[test]
+    fn banner_keeps_panel_content_width_without_left_overflow() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        st.update_banner = Some("2.9.0".into());
+        for _ in 0..4 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let r = st.content_max_probe.expect("内容区探针已记录");
+        assert_eq!(r.min.x, 0.0, "内容区左缘被撑出面板: {r:?}");
+        assert_eq!(r.max.x, st.panel_w, "内容区右缘偏离面板: {r:?}");
+        // 去掉 RTL 末尾多余 add_space 后，搜索行左右内边距仍各为 SEARCH_PAD_X。
+        let p = st.search_probe.expect("搜索行探针已记录");
+        assert!((p.icon_left - (p.panel_left + tk::SEARCH_PAD_X)).abs() < 0.01);
+        assert!(
+            (p.button_rect.right() - (p.panel_left + st.panel_w - tk::SEARCH_PAD_X)).abs() < 0.01
+        );
+    }
+
+    /// 提示条 ×：真实点击返回 UpdateSkip；请求输入焦点后下一帧输入框重新持焦。
+    #[test]
+    fn skip_banner_action_requests_and_restores_input_focus() {
+        use egui::{pos2, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        for _ in 0..2 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let id = st.input_id_probe.expect("搜索框 id 已记录");
+        assert!(ctx.memory(|m| m.has_focus(id)), "首帧后输入框持焦");
+
+        st.update_banner = Some("2.9.0".into());
+        for _ in 0..12 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        // 提示条位于面板最底 36px；× 中心距右缘 30（与 action 文案宽无关）。
+        let banner = egui::Rect::from_min_size(
+            pos2(0.0, MASCOT_STRIP + st.natural_h - update_bar::BAR_H),
+            egui::vec2(st.panel_w, update_bar::BAR_H),
+        );
+        let dismiss = update_bar::palette_banner_layout(banner, 0.0, 20.0)
+            .dismiss
+            .center();
+        let run = |st: &mut PaletteState, events: Vec<egui::Event>| -> Option<Action> {
+            let win_h = st
+                .last_h
+                .unwrap_or(INITIAL_H + MASCOT_STRIP)
+                .max(INITIAL_H + MASCOT_STRIP);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    egui::vec2(st.panel_w, win_h),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                action = st.draw(ui);
+            });
+            out.textures_delta.clear();
+            action
+        };
+        run(&mut st, vec![Event::PointerMoved(dismiss)]);
+        run(
+            &mut st,
+            vec![Event::PointerButton {
+                pos: dismiss,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let action = run(
+            &mut st,
+            vec![Event::PointerButton {
+                pos: dismiss,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(action, Some(Action::UpdateSkip(ref v)) if v == "2.9.0"),
+            "点击提示条 × 应返回 UpdateSkip(2.9.0)"
+        );
+
+        // 模拟点击后 egui 默认点击失焦夺走焦点；request_input_focus 下一帧还回。
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(&mut st, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(id)), "焦点已丢失");
+        st.request_input_focus();
+        run(&mut st, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(id)),
+            "请求后下一帧输入框重新持焦"
+        );
     }
 }
