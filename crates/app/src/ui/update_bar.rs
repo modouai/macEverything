@@ -6,6 +6,7 @@ use eframe::egui;
 
 use crate::i18n;
 use crate::ui::font as ui_font;
+use crate::ui::tokens as tk;
 use crate::ui::update_tokens::UpdatePalette;
 
 /// 悬浮条下沿提示条高度。
@@ -81,7 +82,7 @@ pub fn title_chip_layout(
     action_label_w: f32,
 ) -> ChipLayout {
     let action_w = action_label_w + 16.0; // 左右各 8
-    let chip_w = 8.0 + 14.0 + 6.0 + text_w + 6.0 + action_w + 4.0 + 18.0;
+    let chip_w = 8.0 + 14.0 + 6.0 + text_w + 6.0 + action_w + 6.0 + 18.0 + 4.0;
     let chip = egui::Rect::from_min_size(
         egui::pos2(gear_left - 8.0 - chip_w, bar.center().y - CHIP_H / 2.0),
         egui::vec2(chip_w, CHIP_H),
@@ -92,7 +93,7 @@ pub fn title_chip_layout(
         egui::vec2(18.0, 18.0),
     );
     let action = egui::Rect::from_center_size(
-        egui::pos2(dismiss.left() - 4.0 - action_w / 2.0, cy),
+        egui::pos2(dismiss.left() - 6.0 - action_w / 2.0, cy),
         egui::vec2(action_w, 20.0),
     );
     let icon = egui::Rect::from_center_size(
@@ -203,7 +204,17 @@ pub fn draw_palette_banner(
     secondary_color: egui::Color32,
 ) -> Option<BannerAction> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(panel_w, BAR_H), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0, up.banner_fill);
+    // 底角随面板圆角裁切（设计 §4.4）。
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: tk::PANEL_RADIUS,
+            se: tk::PANEL_RADIUS,
+        },
+        up.banner_fill,
+    );
     let label = i18n::s().update_action_update_now;
     let action_w = text_width_at(ui, label, 12.0) + 20.0;
     let l = palette_banner_layout(rect, action_w, 20.0);
@@ -213,6 +224,7 @@ pub fn draw_palette_banner(
         egui::pos2(l.text_left, rect.top()),
         egui::pos2(l.text_right.max(l.text_left), rect.bottom()),
     );
+    // 超长文案硬裁切、不加省略号：最小面板宽度下文案区空间充足。
     ui.painter().with_clip_rect(text_rect).text(
         egui::pos2(l.text_left, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -220,6 +232,15 @@ pub fn draw_palette_banner(
         ui_font::id(13.0),
         text_color,
     );
+    // 命中注册顺序决定 egui 顶层归属：空白区 open 先注册，动作按钮覆盖其上，
+    // × 最后注册以在边界处胜出。
+    let open = ui.interact(
+        l.open,
+        ui.scope_id().with("update-bar-open"),
+        egui::Sense::click(),
+    );
+    let open_clicked = open.clicked();
+    let _ = open.on_hover_cursor(egui::CursorIcon::PointingHand);
     let action_clicked = paint_action(ui, l.action, label, 12.0, 6, up, "update-bar-action");
     let dismiss = ui.interact(
         l.dismiss,
@@ -236,13 +257,6 @@ pub fn draw_palette_banner(
     if dismiss_clicked {
         return Some(BannerAction::Skip(version.to_owned()));
     }
-    let open = ui.interact(
-        l.open,
-        ui.scope_id().with("update-bar-open"),
-        egui::Sense::click(),
-    );
-    let open_clicked = open.clicked();
-    let _ = open.on_hover_cursor(egui::CursorIcon::PointingHand);
     if action_clicked || open_clicked {
         return Some(BannerAction::Open);
     }
@@ -276,9 +290,14 @@ mod tests {
         assert_eq!(l.chip.right(), gear_left - 8.0);
         assert_eq!(l.chip.height(), 24.0);
         assert!((l.chip.center().y - 16.0).abs() < 0.01);
-        assert_eq!(l.dismiss.right(), l.chip.right() - 4.0);
-        assert!(l.action.right() <= l.dismiss.left());
-        assert!(l.text_left >= l.icon.right());
         assert_eq!(l.icon.left(), l.chip.left() + 8.0);
+        assert_eq!(l.icon.width(), 14.0);
+        assert_eq!(l.text_left - l.icon.right(), 6.0);
+        assert_eq!(l.action.left() - l.text_left, 120.0 + 6.0);
+        assert_eq!(l.action.height(), 20.0);
+        assert_eq!(l.dismiss.left() - l.action.right(), 6.0);
+        assert_eq!(l.dismiss.width(), 18.0);
+        assert_eq!(l.dismiss.height(), 18.0);
+        assert_eq!(l.chip.right() - l.dismiss.right(), 4.0);
     }
 }

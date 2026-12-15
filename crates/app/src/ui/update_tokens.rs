@@ -5,6 +5,7 @@
 
 use eframe::egui;
 
+/// `#RRGGBBAA` → `Color32`。
 #[allow(dead_code)]
 fn c(hex: u32) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(
@@ -22,8 +23,8 @@ pub struct UpdatePalette {
     pub banner_fill: egui::Color32,
     pub banner_icon: egui::Color32,
     pub accent: egui::Color32,
-    pub accent_hover: egui::Color32,
     #[allow(dead_code)]
+    pub accent_hover: egui::Color32,
     pub on_accent: egui::Color32,
     pub tag_new_fill: egui::Color32,
     pub tag_new_text: egui::Color32,
@@ -128,6 +129,13 @@ mod tests {
                 "主按钮悬停",
             ),
             (
+                dark().on_accent,
+                light().on_accent,
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                "主按钮文字",
+            ),
+            (
                 dark().tag_new_fill,
                 light().tag_new_fill,
                 0x7C8EFF29,
@@ -209,5 +217,13 @@ mod tests {
             assert_eq!(d, c(de), "{name} 深色");
             assert_eq!(l, c(le), "{name} 浅色");
         }
+    }
+
+    #[test]
+    fn palette_selects_dark_or_light_table() {
+        assert_eq!(palette(true).banner_fill, dark().banner_fill);
+        assert_eq!(palette(true).accent, dark().accent);
+        assert_eq!(palette(false).banner_fill, light().banner_fill);
+        assert_eq!(palette(false).accent, light().accent);
     }
 }
