@@ -12,6 +12,8 @@
 
 **分支:** `feat/finder-cut`
 
+> 2026-12-15 追加需求「⌘L 锁屏」的设计见 `docs/superpowers/specs/2026-12-15-cmd-l-lock-design.md`，实施计划见 `docs/superpowers/plans/2026-12-15-cmd-l-lock.md`（前置：本计划全部任务）。
+
 ---
 
 ## 通用约定
@@ -1157,6 +1159,9 @@ fn run_loop_thread(ready: mpsc::SyncSender<bool>) {
     THREAD_SRC.store(src.raw(), Ordering::SeqCst);
     THREAD_RL.store(ax_ffi::current_runloop_raw(), Ordering::SeqCst);
     SOURCE.with(|c| *c.borrow_mut() = Some(src));
+    // 初始同步:start() 里的 note_frontmost 发生在 THREAD_SRC 发布之前(信号空转),
+    // 这里按已就位的原子建 tap 并设启用位。
+    apply_tap_state();
     let _ = ready.send(true);
     log::info!("finder-cut: tap 线程就绪");
     ax_ffi::run_current_runloop();

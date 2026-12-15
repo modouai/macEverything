@@ -61,6 +61,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.2 事件 tap：会话级，只在访达前台时启用
 
+> 2026-12-15 修订：本功能与「⌘L 锁屏」共用同一运行时，模块定名 `key_tap_mac`；锁屏开启时 tap 全局启用（本功能自身的启用条件不变）。见 `2026-12-15-cmd-l-lock-design.md` §3.2。
+
 - 会话级事件 tap（`kCGSessionEventTap` + head insert）；监听掩码含 keyDown 与 keyUp（keyUp 只用于收尾吞掉被处理键的松开）。
 - 前台应用切换（NSWorkspace 激活通知）时只改 tap 启用位：Finder 在前台 → `CGEventTapEnable(true)`，其余应用 → 禁用。禁用期间系统不向 tap 投递事件，其它应用按键零唤醒。五个开源实现全部使用会话级 tap，无一使用按 pid 的 tap。
 - 回调再核对一次前台 pid（原子），防前台切换观察者竞态的瞬间。
@@ -122,6 +124,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.8 生命周期
 
+> 2026-12-15 修订：启停入口为 `platform::key_hooks_sync(KeyHookConfig)`（与 ⌘L 锁屏共用），运行期文件 `platform/key_tap_mac.rs`；本节其余语义不变。
+
 - 生效条件 = 开关开启 ∧ 辅助功能已授权。
 - 首次成立：解析前台 Finder → 创建会话级 tap（启用位按当前前台决定）→ 注册前台切换观察者 → 持有一个 `userInitiatedAllowingIdleSystemSleep` 的 process activity（cmdX 实测：无界面时 App Nap 会让 tap 回调超时、系统随后禁用 tap）。
 - 前台切换：观察者只改 tap 启用位，不重建 tap。
@@ -164,7 +168,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 - 关→开先弹应用内确认模态（行为说明 + 权限说明，取消 / 启用），确认后才写设置；与目录助手同款，不使用原生 `NSAlert.runModal`。
 - 未授权：确认后调用 `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` 注册并打开辅助功能设置页；行尾显示授权链接；授权后按 §3.8 生效。
 - 授权等待器与授权跃迁检测泛化为两个功能共用（`refresh_panel_assist_trust_shared` 扩为两个开关的生效条件重算）。
-- 托盘待授权项条件扩为「任一依赖辅助功能的功能开启且未授权」；文案按组合：仅目录助手 / 仅 ⌘X 剪切 / 两者都有。
+- 托盘待授权项条件扩为「任一依赖辅助功能的功能开启且未授权」；文案按组合：仅目录助手 / 仅 ⌘X 剪切 / 两者都有。（2026-12-15 修订：加入 ⌘L 锁屏 后改为三项通用，见 lock 设计 §3.4。）
 - 启动时不弹窗：开关已开但未授权时只挂托盘待授权项与授权监视器。
 - 权限入口名称随 macOS 版本变化：26 及更早为「辅助功能」，27.0–27.2 为「设备控制和数据访问」，27.3+ 为「System & App Protection Override」且系统不再自动弹授权（Command X FAQ 记载）。文案沿用项目现有「设备控制和数据访问」；面板深链不变（`…?Privacy_Accessibility`）。
 
