@@ -108,7 +108,6 @@ catalog! {
     overlay_key_select: "选择" / "Select",
     overlay_key_jump: "跳转" / "Jump",
     overlay_key_close: "关闭" / "Close",
-    update_open_failed: "无法打开下载页" / "Couldn't open the download page",
     update_status_idle: "尚未检查" / "Not checked yet",
     update_status_checking: "正在检查…" / "Checking…",
     update_status_up_to_date: "已是最新版本" / "You're up to date",

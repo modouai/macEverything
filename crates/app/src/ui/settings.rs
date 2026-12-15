@@ -93,18 +93,16 @@ impl SettingsError {
     }
 }
 
-/// 关于分组的更新错误（保存自动检查开关失败 / 打开下载页失败）。
+/// 关于分组的更新错误（保存自动检查开关失败）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpdateError {
     SaveFailed,
-    OpenFailed,
 }
 
 impl UpdateError {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::SaveFailed => i18n::s().settings_save_failed,
-            Self::OpenFailed => i18n::s().update_open_failed,
         }
     }
 }
@@ -987,7 +985,6 @@ impl SettingsState {
     }
 
     /// 自动检查开关落地（纯状态）：保存失败也保留用户选择，仅显示内联错误。
-    /// 保存成功只清 SaveFailed，保留尚未处理的 OpenFailed。
     pub(crate) fn set_check_updates_result(&mut self, enabled: bool, error: Option<UpdateError>) {
         self.file.check_updates = enabled;
         match error {
@@ -1002,13 +999,13 @@ impl SettingsState {
         self.panel_assist_error = error;
     }
 
-    /// 关于分组一次性错误（打开下载页失败）。
+    /// 关于分组一次性错误。
+    #[allow(dead_code)] // 保留给关于组内联错误设置（当前仅 SaveFailed 经保存路径写入）
     pub(crate) fn set_update_error(&mut self, error: Option<UpdateError>) {
         self.update_error = error;
     }
 
-    /// 只清指定类别的关于组错误（保存成功 / 打开下载页成功各清各的，
-    /// 不吞掉另一条尚未处理的错误）。
+    /// 只清指定类别的关于组错误。
     pub(crate) fn clear_update_error(&mut self, kind: UpdateError) {
         if self.update_error == Some(kind) {
             self.update_error = None;
@@ -1016,7 +1013,6 @@ impl SettingsState {
     }
 
     /// 任一设置保存成功：清掉各类保存失败内联错误，避免旧错误跨设置常驻。
-    /// 关于组的保存失败也属于设置保存错误；打开下载页失败保留。
     pub(crate) fn clear_save_errors(&mut self) {
         self.font_error = None;
         self.language_error = None;
@@ -1452,7 +1448,7 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
             super::spawn_update_check(shared, ctx);
             ctx.request_repaint_of(viewport_id());
         }
-        SettingsAction::OpenUpdatePage => apply_update_page(shared, ctx),
+        SettingsAction::OpenUpdatePage => super::open_update_window(shared, ctx),
         SettingsAction::OpenWebsite => {
             // 链接点击属非关键路径:失败只记日志,不占内联错误位。
             if let Err(err) = crate::update::open_website() {
@@ -1917,25 +1913,6 @@ fn apply_panel_assist(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled:
     // pending 由 ROOT 的 logic 消费;设置窗可见时其 pass 也会驱动 logic,
     // 但 ROOT 重绘保证设置窗随后关闭的路径也能及时启动。
     ctx.request_repaint_of(egui::ViewportId::ROOT);
-}
-
-/// 打开官网下载页：失败在关于分组内联显示，并写日志。
-fn apply_update_page(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
-    let error = match crate::update::open_download_page() {
-        Ok(()) => None,
-        Err(err) => {
-            log::warn!("打开下载页失败: {err}");
-            Some(UpdateError::OpenFailed)
-        }
-    };
-    {
-        let mut s = lock_shared(shared);
-        match error {
-            Some(error) => s.settings.set_update_error(Some(error)),
-            None => s.settings.clear_update_error(UpdateError::OpenFailed),
-        }
-    }
-    ctx.request_repaint_of(viewport_id());
 }
 
 /// 语言切换的纯编排：解析有效语言 → 写入设置快照 → 落盘并映射错误。
@@ -3723,50 +3700,10 @@ mod tests {
         assert!(state.file.check_updates);
         assert_eq!(state.update_error, None);
 
-        state.set_update_error(Some(UpdateError::OpenFailed));
-        assert_eq!(state.update_error, Some(UpdateError::OpenFailed));
-
-        // 保存成功（None）只清 SaveFailed；未处理的 OpenFailed 必须保留。
-        state.set_check_updates_result(true, None);
-        assert_eq!(
-            state.update_error,
-            Some(UpdateError::OpenFailed),
-            "自动检查保存成功不得吞掉打开下载页失败"
-        );
-
-        // SaveFailed → 保存成功 → None（原有行为不变）。
         state.set_check_updates_result(false, Some(UpdateError::SaveFailed));
         assert_eq!(state.update_error, Some(UpdateError::SaveFailed));
         state.set_check_updates_result(true, None);
         assert_eq!(state.update_error, None, "保存成功须清 SaveFailed");
-    }
-
-    /// 关于组两类错误的清理互不误伤：保存成功清 SaveFailed、保 OpenFailed；
-    /// 打开下载页成功清 OpenFailed、保 SaveFailed。
-    #[test]
-    fn update_error_clears_only_its_own_kind() {
-        let mut state = test_state();
-        state.set_update_error(Some(UpdateError::OpenFailed));
-        state.clear_update_error(UpdateError::SaveFailed);
-        assert_eq!(
-            state.update_error,
-            Some(UpdateError::OpenFailed),
-            "清理保存失败不得吞掉打开下载页失败"
-        );
-        state.clear_update_error(UpdateError::OpenFailed);
-        assert_eq!(state.update_error, None);
-
-        state.set_update_error(Some(UpdateError::OpenFailed));
-        state.clear_save_errors();
-        assert_eq!(
-            state.update_error,
-            Some(UpdateError::OpenFailed),
-            "保存成功不得清掉打开下载页失败"
-        );
-
-        state.set_check_updates_result(true, Some(UpdateError::SaveFailed));
-        state.clear_save_errors();
-        assert_eq!(state.update_error, None, "保存成功须清保存失败");
     }
 
     #[test]

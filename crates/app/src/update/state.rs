@@ -30,7 +30,6 @@ pub enum UpdatePhase {
 
 /// 下载/校验/安装失败原因（文案由 `update::apply_error_text` 映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 下载/安装流程（后续任务）构造全部错误原因
 pub enum ApplyError {
     Cancelled,
     Interrupted,
@@ -49,7 +48,6 @@ pub enum ApplyError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // 下载/安装 worker（后续任务）构造
 pub enum UpdateEventKind {
     Progress { received: u64, total: u64 },
     Verifying,
@@ -69,7 +67,6 @@ pub struct UpdateEvent {
 struct Job {
     id: u64,
     rx: Receiver<UpdateEvent>,
-    #[allow(dead_code)] // 仅 cancel_download 写入取消位
     cancel: Arc<AtomicBool>,
 }
 
@@ -93,13 +90,10 @@ pub struct UpdateState {
     rx: Option<Receiver<CheckOutcome>>,
     started_at: Option<Instant>,
     release: Option<AvailableRelease>,
-    #[allow(dead_code)] // 更新窗口（后续任务）消费
     skipped_version: Option<String>,
-    #[allow(dead_code)] // 更新窗口（后续任务）消费
     window_open: bool,
     eligibility: Option<Result<(), InstallBlock>>,
     job: Option<Job>,
-    #[allow(dead_code)] // 更新窗口（后续任务）消费
     next_job_id: u64,
     exit_requested: bool,
 }
@@ -124,27 +118,23 @@ impl UpdateState {
         &self.phase
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn release(&self) -> Option<&AvailableRelease> {
         self.release.as_ref()
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn window_open(&self) -> bool {
         self.window_open
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
+    #[allow(dead_code)] // 供跳过版本查询（当前由 apply_skip_version 内部状态直接消费）
     pub fn skipped_version(&self) -> Option<&str> {
         self.skipped_version.as_deref()
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn eligibility(&self) -> Option<&Result<(), InstallBlock>> {
         self.eligibility.as_ref()
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 提示条要显示的版本号：仅当 `Available` 且未被用户跳过。
     pub fn hint_version(&self) -> Option<&str> {
         match &self.phase {
@@ -157,17 +147,14 @@ impl UpdateState {
         }
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn set_skipped_version(&mut self, version: Option<String>) {
         self.skipped_version = version;
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn set_eligibility(&mut self, result: Result<(), InstallBlock>) {
         self.eligibility = Some(result);
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 当前版本已有安装包信息但还没做过资格判定。
     pub fn needs_eligibility(&self) -> bool {
         self.eligibility.is_none()
@@ -382,18 +369,15 @@ impl UpdateState {
 
     // —— 更新窗口 ——
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     pub fn open_window(&mut self) {
         self.window_open = true;
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 隐藏窗口（「稍后提醒」/外部动作）。
     pub fn hide_window(&mut self) {
         self.window_open = false;
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 关闭窗口：下载中 = 取消并隐藏；校验/安装中 = 拒绝；其余 = 隐藏。
     ///
     /// 取消下载只置取消位并回到 `Available`；旧 job 保留到 worker 退出被
@@ -415,7 +399,6 @@ impl UpdateState {
 
     // —— 下载 / 安装 ——
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 开始下载并安装；只在 `Available`（带安装包）或 `DownloadFailed` 时可开始。
     pub fn begin_download(&mut self) -> Option<(u64, Sender<UpdateEvent>, Arc<AtomicBool>)> {
         // 旧 job 尚未被 tick 回收（如取消后 worker 仍在校验/安装或尚未退出）：
@@ -448,7 +431,6 @@ impl UpdateState {
         Some((id, tx, cancel))
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 取消下载：置取消位并回到 `Available`；worker 的迟到 `Failed(Cancelled)` 被忽略。
     pub fn cancel_download(&mut self) {
         if let Some(job) = &self.job {
@@ -461,7 +443,6 @@ impl UpdateState {
         }
     }
 
-    #[allow(dead_code)] // 更新窗口/安装流程（后续任务）调用
     /// 取走「退出以完成安装」请求（一次性）。
     pub fn take_exit_requested(&mut self) -> bool {
         std::mem::take(&mut self.exit_requested)

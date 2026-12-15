@@ -643,7 +643,6 @@ impl Drop for EligibilityRunningGuard {
 }
 
 /// 资格判定工作线程：只对已发现且带安装包的版本执行一次。
-#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let (size, version) = {
         let s = lock_shared(shared);
@@ -694,7 +693,6 @@ pub(crate) fn spawn_update_eligibility(shared: &Arc<Mutex<Shared>>, ctx: &egui::
 }
 
 /// 开始下载并安装（调用方须已确认可安装）：所有阻塞操作在 `update-install` 线程。
-#[allow(dead_code)] // 更新窗口 wiring（后续任务）消费
 pub(crate) fn spawn_update_download(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let Some((job, id, tx, cancel)) = prepare_install_job(shared) else {
         // 组装失败（状态已回滚/未变更）：仍唤醒更新窗口与根帧刷回当前态。
@@ -1743,14 +1741,16 @@ impl App {
                 TrayMsg::UpdateAction => {
                     let phase = { self.shared().update.phase().clone() };
                     match phase {
-                        UpdatePhase::Available { .. } => {
-                            log::info!("托盘:打开下载页");
-                            if let Err(err) = update::open_download_page() {
-                                log::warn!("打开下载页失败: {err}");
-                            }
+                        UpdatePhase::Available { .. }
+                        | UpdatePhase::DownloadFailed { .. }
+                        | UpdatePhase::Downloading { .. } => {
+                            log::info!("托盘:打开更新窗口");
+                            open_update_window(&self.shared, ctx);
                         }
-                        UpdatePhase::Checking => {
-                            log::debug!("托盘:检查进行中,忽略重复点击");
+                        UpdatePhase::Checking
+                        | UpdatePhase::Verifying { .. }
+                        | UpdatePhase::Installing { .. } => {
+                            log::debug!("托盘:更新检查或安装进行中,忽略点击");
                         }
                         _ => {
                             log::info!("托盘:检查更新");
@@ -2222,6 +2222,15 @@ impl eframe::App for App {
         }
         if let Some(tray) = &mut self.tray {
             tray.sync_update(phase);
+        }
+        // 安装完成：走托盘退出同一条干净退出路径（工作线程已完成原子交换）。
+        let exit_for_update = self.shared().update.take_exit_requested();
+        if exit_for_update {
+            log::info!("更新:安装完成,退出 App 以重新启动");
+            self.window_size.flush(&self.paths.data_dir);
+            self.quitting = true;
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
 
         // 完整窗口(Task 17):结果会话推进——防抖到期发查询、收两路回投。
