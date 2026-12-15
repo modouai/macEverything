@@ -394,6 +394,13 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         }
     }
 
+    // 可见期跟随系统外观：先应用主题再取本帧调色板，避免换主题当帧仍用旧色。
+    let now = Instant::now();
+    let theme_changed = lock_shared(shared).theme.maybe_apply(&ctx, now);
+    if theme_changed {
+        // `set_theme` 只改偏好；显式排一帧让本视口按新主题出图。
+        ctx.request_repaint_of(viewport_id());
+    }
     let dark = ui.visuals().dark_mode;
     let pal = st::palette(dark);
     let up = update_tokens::palette(dark);
@@ -425,11 +432,9 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
         pal.text_primary,
     );
 
-    // 快照（锁内复制，绘制与动作落地都在锁外）；同时节流跟随系统主题。
-    let now = Instant::now();
+    // 快照（锁内复制，绘制与动作落地都在锁外）。
     let (phase, release, eligibility, open) = {
-        let mut s = lock_shared(shared);
-        let _ = s.theme.maybe_apply(&ctx, now);
+        let s = lock_shared(shared);
         (
             s.update.phase().clone(),
             s.update.release().cloned(),
@@ -469,8 +474,11 @@ pub fn draw(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             egui::Color32::WHITE,
         );
     } else {
-        ui.painter()
-            .rect_filled(icon_rect, egui::CornerRadius::same(12), up.accent);
+        ui.painter().rect_filled(
+            icon_rect,
+            egui::CornerRadius::same(st::WINDOW_RADIUS),
+            up.accent,
+        );
     }
     if !version.is_empty() {
         let title = i18n::format::update_available(&version);
