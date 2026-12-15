@@ -92,6 +92,11 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=4 "$APP"
 
+# 2b) 公证 staple 完成后重打分发 ZIP（带 stapled 票据），并出 .zip.sha256
+rm -f "$ZIP" "$ZIP.sha256"
+ditto -c -k --keepParent "$APP" "$ZIP"
+shasum -a 256 "$ZIP" | tee "$ZIP.sha256"
+
 # 3) 组装 DMG（App + /Applications 链接）
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mce-dmg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -110,9 +115,32 @@ xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
 
+# 4b) Cloudflare Pages 单文件上限 25 MiB（DMG 与 ZIP 任一超限即失败）。
+# 超限时迁移到 R2（Pages Function + R2 binding，URL 不变），见 docs/development.md。
+PAGES_LIMIT=$((25 * 1024 * 1024))
+for artifact in "$DMG" "$ZIP"; do
+  size="$(stat -f%z "$artifact")"
+  if (( size > PAGES_LIMIT )); then
+    echo "错误: $(basename "$artifact") ${size} 字节超过 Cloudflare Pages 单文件上限 25 MiB" >&2
+    exit 1
+  fi
+done
+
 # 5) 摘要
 shasum -a 256 "$DMG" | tee "$DMG.sha256"
 
+# 清单条目（站点仓 version.json releases[0] 所需字段；更新说明另行手工填写）
+ZIP_SHA="$(awk '{print $1}' "$ZIP.sha256")"
+ZIP_SIZE="$(stat -f%z "$ZIP")"
+echo "== 清单条目（站点仓 version.json releases[0]） =="
+cat <<EOF
+{
+  "version": "${VERSION}",
+  "size": ${ZIP_SIZE},
+  "sha256": "${ZIP_SHA}",
+  "url": "https://maceverything.modouai.dev/downloads/macEverything-${VERSION}.zip"
+}
+EOF
 echo "== 完成 =="
 echo "DMG: $(cd "$(dirname "$DMG")" && pwd)/$(basename "$DMG")"
 echo "SHA256: $DMG.sha256"
