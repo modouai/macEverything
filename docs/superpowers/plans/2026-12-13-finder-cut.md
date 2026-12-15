@@ -873,12 +873,12 @@ pub fn set_messaging_timeout(el: &AXRef, secs: f32) {
 }
 
 /// 释放一个 +1 的 CF 对象(跨模块 RAII 用;值为空则 no-op)。
-pub fn cf_release(p: *mut std::ffi::c_void) {
+/// SAFETY:调用方保证 p 为 +1 引用且此后不再使用。
+pub unsafe fn cf_release(p: *mut c_void) {
     if p.is_null() {
         return;
     }
-    // SAFETY:调用方保证 p 为 +1 引用且此后不再使用。
-    unsafe { CFRelease(p) }
+    CFRelease(p)
 }
 ```
 
@@ -1324,7 +1324,8 @@ struct InputSource(*mut c_void);
 
 impl Drop for InputSource {
     fn drop(&mut self) {
-        ax_ffi::cf_release(self.0);
+        // SAFETY:src 为 TISCopy* 返回的 +1 引用,由本包装独占,只释放一次。
+        unsafe { ax_ffi::cf_release(self.0) };
     }
 }
 
