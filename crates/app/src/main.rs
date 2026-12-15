@@ -99,6 +99,11 @@ fn main() -> anyhow::Result<()> {
         platform::probe_start();
     }
 
+    // ⌘X 剪切 M0 探针:仅显式环境变量启用(逐键日志 + 焦点 role + 键位翻译)。
+    if std::env::var("MCE_FINDER_CUT_PROBE").as_deref() == Ok("1") {
+        platform::finder_cut_probe_start();
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("macEverything")

@@ -24,6 +24,8 @@ pub mod dialog_navigator;
 /// 访达 ⌘X 剪切的跨平台纯逻辑（单测与 UI 接线层共用）。
 pub mod finder_cut;
 #[cfg(target_os = "macos")]
+pub mod finder_cut_mac;
+#[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_quicklook;
@@ -774,6 +776,36 @@ pub fn panel_assist_trusted() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// 启动访达 ⌘X 剪切运行时(主线程;幂等)。false = tap 线程未就绪(未授权等)。
+#[allow(dead_code)] // Task 6/7 接线消费
+pub fn finder_cut_start() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        finder_cut_mac::start()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 停用访达 ⌘X 剪切运行时(主线程;幂等)。
+#[allow(dead_code)] // Task 6/7 接线消费
+pub fn finder_cut_stop() {
+    #[cfg(target_os = "macos")]
+    {
+        finder_cut_mac::stop();
+    }
+}
+
+/// 探针启动(MCE_FINDER_CUT_PROBE=1;开发取证,不进产品路径)。
+pub fn finder_cut_probe_start() {
+    #[cfg(target_os = "macos")]
+    {
+        finder_cut_mac::probe_start();
     }
 }
 
