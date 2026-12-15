@@ -87,6 +87,8 @@ pub mod settings_tokens;
 pub mod settings_view;
 pub mod theme;
 pub mod tokens;
+mod update_bar;
+mod update_tokens;
 pub mod window_tokens;
 
 use eframe::egui;
