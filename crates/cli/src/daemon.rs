@@ -201,8 +201,16 @@ const FLUSH_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(120);
 /// 阈值)。目录 diff 会把整份 listing 收进 Overlay,大目录/事件风暴下条目数可
 /// 远超 dirty 计数;无上限时单次增量可长到百万级(堆峰值与 flush 后死页都随之
 /// 放大)。超限合并把常驻 Overlay 钉在几十 MB 量级。
-const OVERLAY_FLUSH_ENTRIES: usize = 150_000;
-const OVERLAY_FLUSH_BYTES: usize = 32 * 1024 * 1024;
+///
+/// 上限必须高于单个大目录首次 diff 的影子工作集(2026-12-16 实机:索引根下
+/// `target/debug/deps` 23.9 万条 / 32.9MB;旧条目闸 15 万低于它——arena 32.9MB
+/// 本身仍低于旧 32 MiB 字节闸,实机由条目闸触发——该目录每次 cargo 构建改动
+/// 任意文件都复制整份 listing 进 Overlay → 立刻越过规模闸 → 重写 153MB 索引
+/// 两遍,单次进程 299 次落盘写 95GB,其中一天 174 次)。
+/// 影子工作集是常态驻留成本,flush 清掉后下一次改动又会重建,按它触发只会
+/// 反复整包重写;变更积累仍由 `FLUSH_DIRTY_LIMIT`(30 000)主导。
+const OVERLAY_FLUSH_ENTRIES: usize = 400_000;
+const OVERLAY_FLUSH_BYTES: usize = 48 * 1024 * 1024;
 /// 事件合批静默窗(tech.md 增量管线)。
 const BATCH_WINDOW: Duration = Duration::from_millis(100);
 /// 首扫流式聚合批大小:每批持写锁聚合后即释放,批间查询可见已扫部分(product 场景 2)。
@@ -4750,6 +4758,23 @@ mod tests {
         ));
         assert!(overlay_exceeds_limit(OVERLAY_FLUSH_ENTRIES, 0));
         assert!(overlay_exceeds_limit(0, OVERLAY_FLUSH_BYTES));
+    }
+
+    /// 单个大目录首次 diff 的影子工作集不得触发规模闸(2026-12-16 实机形态:
+    /// `target/debug/deps` 238 445 条 / 32.9MB 每次 cargo 构建都会重建)。
+    /// 突变「条目闸改回 150_000」或「字节闸改回 32MiB」→ 本测红。
+    #[test]
+    fn single_large_dir_shadow_overlay_does_not_trigger_gate() {
+        assert!(
+            !overlay_exceeds_limit(238_445, 32_900_000),
+            "单大目录影子工作集是常态驻留,不得触发整包重写"
+        );
+        assert!(
+            !overlay_exceeds_limit(0, 40_000_000),
+            "字节闸须高于实机影子工作集及头寸(旧 32MiB=33.55MB 会触发)"
+        );
+        // 仍受硬上限约束:两个同规模大目录的影子会越界,按内存上限落盘。
+        assert!(overlay_exceeds_limit(2 * 238_445, 2 * 32_900_000));
     }
 
     /// should_flush 的优先级:dirty 0 短路 → 失败退避窗口 → 两道触发。
