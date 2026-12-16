@@ -50,6 +50,12 @@ fn main() -> anyhow::Result<()> {
     // 0) 单实例(eframe 前):二次启动在 acquire 内「唤起已有实例 + exit(0)」
     let (instance, incoming) = single_instance::acquire(&paths)?;
 
+    // 启动清理：上次更新遗留的缓存与安装目录里的 incoming 目录。
+    // 必须在单实例闸门之后：二次启动不得删除运行中实例的暂存/安装状态。
+    let updates_dir = ui::update_updates_dir();
+    let bundle = platform::current_bundle_path();
+    update::install::cleanup_leftovers(&updates_dir, bundle.as_deref());
+
     // 1) 引擎探测/拉起:失败不阻塞 UI(错误展示 Task 12 接,此处 stderr 留痕)。
     // 成功才置「期望运行」:启动即离线是合法状态,存活监控不得擅自拉起。
     match engine_launcher::ensure_engine(&paths) {

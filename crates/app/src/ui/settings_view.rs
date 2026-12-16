@@ -1636,10 +1636,6 @@ fn draw_about_group(
     extra_h: f32,
     actions: &mut Vec<SettingsAction>,
 ) {
-    let version_error = match data.update_error {
-        Some(UpdateError::OpenFailed) => Some(UpdateError::OpenFailed.text()),
-        _ => None,
-    };
     let auto_check_error = match data.update_error {
         Some(UpdateError::SaveFailed) => Some(UpdateError::SaveFailed.text()),
         _ => None,
@@ -1648,8 +1644,8 @@ fn draw_about_group(
     let rows = [
         GroupRow {
             kind: RowKind::Version,
-            spec: RowSpec::new(ROW_H).with_extra(extra_for(version_error.is_some(), extra_h)),
-            error: version_error,
+            spec: RowSpec::new(ROW_H),
+            error: None,
             note: None,
             note2: None,
             hint: None,
@@ -1745,7 +1741,7 @@ fn draw_version_row(
     );
     let status_color = match phase {
         UpdatePhase::Available { .. } => palette.switch_on,
-        UpdatePhase::Failed => palette.error_text,
+        UpdatePhase::Failed | UpdatePhase::DownloadFailed { .. } => palette.error_text,
         _ => palette.text_secondary,
     };
     draw_text(
@@ -1761,7 +1757,9 @@ fn draw_version_row(
 
     if draw_update_button(ui, button, phase, palette) {
         actions.push(match phase {
-            UpdatePhase::Available { .. } => SettingsAction::OpenUpdatePage,
+            UpdatePhase::Available { .. }
+            | UpdatePhase::Downloading { .. }
+            | UpdatePhase::DownloadFailed { .. } => SettingsAction::OpenUpdatePage,
             _ => SettingsAction::CheckUpdate,
         });
     }
@@ -1815,7 +1813,10 @@ fn draw_update_button(
             egui::Sense::hover()
         },
     );
-    let primary = matches!(phase, UpdatePhase::Available { .. });
+    let primary = matches!(
+        phase,
+        UpdatePhase::Available { .. } | UpdatePhase::DownloadFailed { .. }
+    );
     let (base_fill, base_text) = if primary {
         (palette.switch_on, palette.switch_knob)
     } else {
@@ -4847,13 +4848,27 @@ mod tests {
         );
     }
 
-    /// 版本行按钮：有新版 → 打开下载页；其余可点阶段 → 检查更新；检查中禁用。
+    /// 版本行按钮：有新版或下载失败 → 打开更新窗口；其余可点阶段 → 检查更新；检查中禁用。
     #[test]
     fn update_action_button_emits_phase_specific_action() {
         let cases = [
             (
                 UpdatePhase::Available {
                     version: "9.9.9".into(),
+                },
+                Some(SettingsAction::OpenUpdatePage),
+            ),
+            (
+                UpdatePhase::Downloading {
+                    received: 1,
+                    total: 10,
+                },
+                Some(SettingsAction::OpenUpdatePage),
+            ),
+            (
+                UpdatePhase::DownloadFailed {
+                    version: "9.9.9".into(),
+                    reason: crate::update::ApplyError::Network,
                 },
                 Some(SettingsAction::OpenUpdatePage),
             ),

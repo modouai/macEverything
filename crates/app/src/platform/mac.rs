@@ -127,8 +127,8 @@ pub fn kill_process_group(pid: u32, signal: i32) {
 
 /// 悬浮条窗口标题(定义在 facade,ui 与平台层共用;`NSApp.windows()` 中按此定位)。
 use super::{
-    monotonic_ms, palette_width, settings_window_titles, MenuEntry, SpaceChange, ICON_PX,
-    OVERLAY_TITLE, PALETTE_TITLE,
+    monotonic_ms, palette_width, settings_window_titles, update_window_titles, MenuEntry,
+    SpaceChange, ICON_PX, OVERLAY_TITLE, PALETTE_TITLE,
 };
 use crate::ui::overlay::{OVERLAY_H, OVERLAY_W};
 use crate::ui::overlay_layout;
@@ -482,6 +482,7 @@ struct ShrunkSizes {
     palette: Option<NSSize>,
     settings: Option<NSSize>,
     overlay: Option<NSSize>,
+    update: Option<NSSize>,
 }
 
 impl ShrunkSizes {
@@ -491,6 +492,7 @@ impl ShrunkSizes {
             MainWindow::Palette => self.palette,
             MainWindow::Settings => self.settings,
             MainWindow::Overlay => self.overlay,
+            MainWindow::Update => self.update,
         }
     }
 
@@ -500,6 +502,7 @@ impl ShrunkSizes {
             MainWindow::Palette => self.palette = size,
             MainWindow::Settings => self.settings = size,
             MainWindow::Overlay => self.overlay = size,
+            MainWindow::Update => self.update = size,
         }
     }
 
@@ -524,13 +527,14 @@ fn record_shrink_slot(saved: &mut ShrunkSizes, kind: MainWindow, observed: NSSiz
     true
 }
 
-/// 三个主视口窗口 + 保存面板助手浮层(缩窗/恢复的定向对象)。
+/// 三个主视口窗口 + 保存面板助手浮层 + 更新窗口(缩窗/恢复的定向对象)。
 #[derive(Clone, Copy, Debug)]
 enum MainWindow {
     Root,
     Palette,
     Settings,
     Overlay,
+    Update,
 }
 
 /// 全隐缩窗定时器代号:显示动作递增即可作废尚未触发的旧定时器。
@@ -650,6 +654,7 @@ pub(crate) fn shrink_hidden_windows() -> bool {
         return false;
     };
     let overlay = find_window_by_title(mtm, Some(&root), &[OVERLAY_TITLE]);
+    let update = find_window_by_title(mtm, Some(&root), &update_window_titles());
     let mut windows = vec![
         (&root, MainWindow::Root, "root"),
         (&palette, MainWindow::Palette, "palette"),
@@ -657,6 +662,11 @@ pub(crate) fn shrink_hidden_windows() -> bool {
     ];
     if let Some(overlay) = overlay.as_ref() {
         windows.push((overlay, MainWindow::Overlay, "overlay"));
+    }
+    // 更新窗口尚未创建（从未打开过）时不参与缩窗；已创建则与其余视口同样
+    // 缩到 1×1/清 drawable，显示前由 `show_update_window` 恢复尺寸。
+    if let Some(update) = update.as_ref() {
+        windows.push((update, MainWindow::Update, "update"));
     }
     // 最小化窗口的恢复可能绕过本 app 的显示路径(点 Dock 图标),1×1 尺寸会
     // 直接呈现在用户面前;全屏窗口的尺寸由系统 Space 管理。两类一律不缩。
@@ -718,7 +728,7 @@ pub(crate) fn shrink_hidden_windows() -> bool {
     // glutin 让上下文常驻 current)时如实留痕并只保留缩窗效果。
     match objc2_app_kit::NSOpenGLContext::currentContext() {
         Some(ctx) => {
-            // 只清「本 app 四个视口」的上下文:currentContext 正常即 eframe 的
+            // 只清「本 app 五个视口」的上下文:currentContext 正常即 eframe 的
             // glow 上下文;若 view 关联到别的视图(未来接入第二个 GL 组件),跳过清除。
             let current_view = ctx.view(mtm);
             let owns = current_view.as_deref().is_none_or(|v| {
@@ -1357,6 +1367,60 @@ pub fn show_settings_window(center: bool) -> Result<()> {
     let f = win.frame();
     log::info!(
         "设置窗口唤起:center={center} isVisible={} isKey={} frame={:.0}x{:.0}@({:.0},{:.0})",
+        win.isVisible(),
+        win.isKeyWindow(),
+        f.size.width,
+        f.size.height,
+        f.origin.x,
+        f.origin.y
+    );
+    Ok(())
+}
+
+/// 更新窗口原生居中/置前（与 `show_settings_window` 同模式）。
+pub fn show_update_window(center: bool) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Err(anyhow!("show_update_window 非主线程调用"));
+    };
+    let root = PALETTE.with(|cell| cell.borrow().root.clone());
+    let win = find_window_by_title(mtm, root.as_deref(), &update_window_titles())
+        .ok_or_else(|| anyhow!("更新窗口未就绪(视口尚未创建)"))?;
+    // 全隐缩窗态:先恢复尺寸再居中/置前(居中按恢复后的 frame 计算)。
+    cancel_surface_shrink();
+    restore_window_size(&win, MainWindow::Update);
+    let app = NSApplication::sharedApplication(mtm);
+    // 硬激活（同 show_root_window）：悬浮条是 non-activating panel，点击不授予
+    // 激活许可；macOS 14+ 无参 activate() 会静默失败，窗口被前台应用压在下面。
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    if win.isMiniaturized() {
+        win.deminiaturize(None);
+        log::info!("更新窗口最小化中:deminiaturize 恢复");
+    }
+    if center {
+        let visible = screen_with_point(mtm, NSEvent::mouseLocation())
+            .map(|s| s.visibleFrame())
+            .unwrap_or_else(|| {
+                NSScreen::mainScreen(mtm)
+                    .map(|s| s.visibleFrame())
+                    .unwrap_or_else(|| {
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1920.0, 1080.0))
+                    })
+            });
+        let frame = win.frame();
+        let origin = settings_origin(visible, frame.size.width, frame.size.height);
+        win.setFrameOrigin(origin);
+    }
+    // 从悬浮条（可能是他人全屏 Space 上的 non-activating panel）进入更新窗口时，
+    // 允许窗口跟随当前 Space，否则会留在 App 原 Space 且不可见（同根窗 2026-10-19）。
+    win.setCollectionBehavior(
+        win.collectionBehavior() | NSWindowCollectionBehavior::MoveToActiveSpace,
+    );
+    win.orderFrontRegardless();
+    win.makeKeyAndOrderFront(None);
+    let f = win.frame();
+    log::info!(
+        "更新窗口唤起:center={center} isVisible={} isKey={} frame={:.0}x{:.0}@({:.0},{:.0})",
         win.isVisible(),
         win.isKeyWindow(),
         f.size.width,
@@ -2093,6 +2157,13 @@ pub fn settings_visible() -> Option<bool> {
     let mtm = MainThreadMarker::new()?;
     let root = PALETTE.with(|cell| cell.borrow().root.clone());
     find_window_by_title(mtm, root.as_deref(), &settings_window_titles()).map(|w| w.isVisible())
+}
+
+/// 更新窗口当前原生可见性（按标题回读；未创建/非主线程 → None）。
+pub fn update_window_visible() -> Option<bool> {
+    let mtm = MainThreadMarker::new()?;
+    let root = PALETTE.with(|cell| cell.borrow().root.clone());
+    find_window_by_title(mtm, root.as_deref(), &update_window_titles()).map(|w| w.isVisible())
 }
 
 /// 浮层窗当前原生可见性(诊断用;未创建/非主线程 → None)。
@@ -3230,14 +3301,15 @@ mod tests {
     }
 
     /// 模拟一次缩窗轮次(只做纯状态部分):返回每个窗口本轮是否应缩。
-    fn shrink_round(saved: &mut ShrunkSizes, live: [NSSize; 4]) -> [bool; 4] {
+    fn shrink_round(saved: &mut ShrunkSizes, live: [NSSize; 5]) -> [bool; 5] {
         let kinds = [
             MainWindow::Root,
             MainWindow::Palette,
             MainWindow::Settings,
             MainWindow::Overlay,
+            MainWindow::Update,
         ];
-        let mut out = [false; 4];
+        let mut out = [false; 5];
         for (i, kind) in kinds.into_iter().enumerate() {
             out[i] = record_shrink_slot(saved, kind, live[i]);
         }
@@ -3261,8 +3333,24 @@ mod tests {
         assert_eq!(saved.slot(MainWindow::Overlay), None, "take 后清空");
     }
 
-    /// C1 回归钉:四窗缩窗 → 只打开悬浮条(其快照被 take)→ 再次全隐缩窗。
-    /// 第二次观测到的 root/settings/overlay 是 1×1,但**不得覆盖**首次快照;
+    /// Update 槽位映射钉:与 overlay 同样独立往返,不串到其余窗口。
+    #[test]
+    fn update_slot_roundtrips_independently() {
+        let size = NSSize::new(520.0, 500.0);
+        let mut saved = ShrunkSizes::default();
+        assert_eq!(saved.slot(MainWindow::Update), None);
+        saved.set(MainWindow::Update, Some(size));
+        assert_eq!(saved.slot(MainWindow::Update), Some(size));
+        assert_eq!(saved.root, None, "update 写入不得串到 root");
+        assert_eq!(saved.palette, None, "update 写入不得串到 palette");
+        assert_eq!(saved.settings, None, "update 写入不得串到 settings");
+        assert_eq!(saved.overlay, None, "update 写入不得串到 overlay");
+        assert_eq!(saved.take(MainWindow::Update), Some(size));
+        assert_eq!(saved.slot(MainWindow::Update), None, "take 后清空");
+    }
+
+    /// C1 回归钉:五窗缩窗 → 只打开悬浮条(其快照被 take)→ 再次全隐缩窗。
+    /// 第二次观测到的 root/settings/overlay/update 是 1×1,但**不得覆盖**首次快照;
     /// 之后打开完整窗口必须恢复原始尺寸(而不是 1×1)。
     ///
     /// 突变:把 [`record_shrink_slot`] 改回「无条件记录/整体覆盖」→ 第二次
@@ -3273,32 +3361,35 @@ mod tests {
         let palette = NSSize::new(700.0, 500.0);
         let settings = NSSize::new(620.0, 600.0);
         let overlay = NSSize::new(420.0, 300.0);
+        let update = NSSize::new(520.0, 500.0);
         let one = NSSize::new(1.0, 1.0);
 
         let mut saved = ShrunkSizes::default();
         assert_eq!(
-            shrink_round(&mut saved, [root, palette, settings, overlay]),
-            [true, true, true, true],
-            "首次全隐:四窗都应缩并记录原始尺寸"
+            shrink_round(&mut saved, [root, palette, settings, overlay, update]),
+            [true, true, true, true, true],
+            "首次全隐:五窗都应缩并记录原始尺寸"
         );
 
         // 用户只打开悬浮条:显示路径 take 掉 palette 快照并恢复原尺寸;
-        // root/settings/overlay 保持 1×1,快照原样保留。
+        // root/settings/overlay/update 保持 1×1,快照原样保留。
         assert_eq!(saved.take(MainWindow::Palette), Some(palette));
         assert_eq!(saved.root, Some(root));
         assert_eq!(saved.settings, Some(settings));
         assert_eq!(saved.overlay, Some(overlay));
+        assert_eq!(saved.update, Some(update));
 
-        // 悬浮条再隐藏,30s 后第二次缩窗:root/settings/overlay 实际读到 1×1。
-        let shrunk = shrink_round(&mut saved, [one, palette, one, one]);
+        // 悬浮条再隐藏,30s 后第二次缩窗:root/settings/overlay/update 实际读到 1×1。
+        let shrunk = shrink_round(&mut saved, [one, palette, one, one, one]);
         assert_eq!(
             shrunk,
-            [false, true, false, false],
+            [false, true, false, false, false],
             "已缩窗口不得重复缩窗/重新捕获"
         );
         assert_eq!(saved.root, Some(root), "root 原始尺寸不得被 1×1 覆盖");
         assert_eq!(saved.settings, Some(settings), "settings 同上");
         assert_eq!(saved.overlay, Some(overlay), "overlay 同上");
+        assert_eq!(saved.update, Some(update), "update 同上");
         assert_eq!(
             saved.palette,
             Some(palette),
@@ -3319,21 +3410,29 @@ mod tests {
             NSSize::new(700.0, 500.0),
             NSSize::new(620.0, 600.0),
             NSSize::new(420.0, 300.0),
+            NSSize::new(520.0, 500.0),
         ];
         let one = NSSize::new(1.0, 1.0);
         let mut saved = ShrunkSizes::default();
         assert!(shrink_round(&mut saved, first).iter().all(|v| *v));
         assert!(
-            !shrink_round(&mut saved, [one; 4]).iter().any(|v| *v),
+            !shrink_round(&mut saved, [one; 5]).iter().any(|v| *v),
             "已缩窗口不应再次缩"
         );
         assert_eq!(
-            [saved.root, saved.palette, saved.settings, saved.overlay],
+            [
+                saved.root,
+                saved.palette,
+                saved.settings,
+                saved.overlay,
+                saved.update
+            ],
             [
                 Some(first[0]),
                 Some(first[1]),
                 Some(first[2]),
-                Some(first[3])
+                Some(first[3]),
+                Some(first[4])
             ]
         );
     }

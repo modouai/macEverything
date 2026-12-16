@@ -31,6 +31,8 @@ pub mod lock_screen;
 pub mod mac;
 #[cfg(target_os = "macos")]
 pub mod mac_quicklook;
+#[cfg(target_os = "macos")]
+pub mod mac_update;
 /// 保存面板助手的跨平台事件/屏蔽状态与决策纯逻辑(UI 接线层与单测使用)。
 pub mod panel_assist;
 // 保存面板助手(M0 探针 + 检测先行版):与 ax_ffi 同款 cfg,保持模块一致性。
@@ -67,6 +69,14 @@ pub fn settings_window_titles() -> [&'static str; 2] {
     [
         crate::i18n::strings(crate::i18n::Lang::ZhHans).settings_title,
         crate::i18n::strings(crate::i18n::Lang::En).settings_title,
+    ]
+}
+
+/// 更新窗口可接受的两种原生标题（中/英，查找时同时匹配）。
+pub fn update_window_titles() -> [&'static str; 2] {
+    [
+        crate::i18n::strings(crate::i18n::Lang::ZhHans).update_window_title,
+        crate::i18n::strings(crate::i18n::Lang::En).update_window_title,
     ]
 }
 
@@ -532,6 +542,31 @@ pub fn show_settings_window(center: bool) -> anyhow::Result<()> {
     {
         let _ = center;
         Err(anyhow::anyhow!("非 macOS:设置窗口原生定位/置前不可用"))
+    }
+}
+
+/// 原生居中/置前更新窗口。
+pub fn show_update_window(center: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::show_update_window(center)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = center;
+        Err(anyhow::anyhow!("非 macOS"))
+    }
+}
+
+/// 更新窗口当前原生可见性（未创建/非主线程 → None）。
+pub fn update_window_visible() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::update_window_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -1052,6 +1087,191 @@ pub fn fetch_url_bytes(
     {
         let _ = (url, timeout, max_bytes);
         Err("非 macOS:网络不可用".to_owned())
+    }
+}
+
+/// 下载失败分类（`update::worker` 据此映射 `ApplyError`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    Cancelled,
+    Timeout,
+    /// 长度/已收字节超过清单大小或全局上限。
+    TooLarge,
+    Failed(String),
+}
+
+/// 运行中 macOS 版本（"14.6.1"；非 macOS 返回 "0.0.0"）。
+pub fn macos_version() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::macos_version()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "0.0.0".to_owned()
+    }
+}
+
+/// 下载文件到 `dest`；语义见 `mac_update::download_file`。
+#[allow(clippy::too_many_arguments)]
+pub fn download_file(
+    url: &str,
+    dest: &std::path::Path,
+    expected_host: &str,
+    max_bytes: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: &dyn Fn(u64, u64),
+    no_progress_timeout: std::time::Duration,
+) -> Result<(), DownloadError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::download_file(
+            url,
+            dest,
+            expected_host,
+            max_bytes,
+            cancel,
+            on_progress,
+            no_progress_timeout,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            url,
+            dest,
+            expected_host,
+            max_bytes,
+            cancel,
+            on_progress,
+            no_progress_timeout,
+        );
+        Err(DownloadError::Failed("非 macOS:网络不可用".to_owned()))
+    }
+}
+
+/// 新包校验失败分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    Version,
+    Signature(String),
+    Other(String),
+}
+
+/// 当前 App 的 `.app` 包路径（非 `.app` 形态返回 None）。
+pub fn current_bundle_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::current_bundle_path()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// 校验解包后的新 App（签名 + 版本）。
+pub fn verify_app_bundle(
+    new_app: &std::path::Path,
+    expected_version: &str,
+) -> Result<(), VerifyError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::verify_app_bundle(new_app, expected_version)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (new_app, expected_version);
+        Err(VerifyError::Other("非 macOS:签名校验不可用".to_owned()))
+    }
+}
+
+/// 本进程是否 Developer ID 签名。
+pub fn is_developer_id_signed_self() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::is_developer_id_signed_self()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 文件流式 SHA-256（十六进制小写）。
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::sha256_file(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err("非 macOS:SHA-256 不可用".to_owned())
+    }
+}
+
+/// `ditto -x -k` 解包。
+pub fn extract_zip(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::extract_zip(zip, dest)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (zip, dest);
+        Err("非 macOS:解包不可用".to_owned())
+    }
+}
+
+/// 已派生的安装 helper 句柄（成功路径 disarm，失败路径 terminate）。
+pub struct InstallHelper {
+    #[cfg(target_os = "macos")]
+    inner: mac_update::InstallHelper,
+}
+
+impl InstallHelper {
+    /// 终止 helper 进程组并回收子进程。
+    pub fn terminate(self) {
+        #[cfg(target_os = "macos")]
+        self.inner.terminate();
+    }
+
+    /// 交换成功：放任 helper 在 App 退出后继续执行。
+    pub fn disarm(self) {
+        #[cfg(target_os = "macos")]
+        self.inner.disarm();
+    }
+}
+
+/// 派生安装 helper（位置参数见 `update::install::helper_argv`）。
+pub fn spawn_install_helper(
+    argv: &[std::ffi::OsString],
+    log: &std::path::Path,
+) -> Result<InstallHelper, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(InstallHelper {
+            inner: mac_update::spawn_install_helper(argv, log)?,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (argv, log);
+        Err("非 macOS:helper 不可用".to_owned())
+    }
+}
+
+/// 原子交换两个同卷路径。
+pub fn atomic_swap_paths(a: &std::path::Path, b: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_update::atomic_swap(a, b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b);
+        Err("非 macOS:原子交换不可用".to_owned())
     }
 }
 

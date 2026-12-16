@@ -2,8 +2,8 @@
 //!
 //! 界面偏好（字号、语言、启动时自动检查更新、保存面板目录助手）与两个全局
 //! 快捷键入此文件；`check_updates` 与 `save_panel_assist` 默认开启，缺字段按
-//! true 读取（前向兼容）。开机自启的真源是 SMAppService，排除目录的真源是
-//! 引擎配置，均不写入本文件（design §三）。
+//! true 读取（前向兼容）。`skipped_version` 缺省为 `None`。开机自启的真源是
+//! SMAppService，排除目录的真源是引擎配置，均不写入本文件（design §三）。
 //!
 //! 读取：文件缺失 → 默认值；损坏/读取失败 → 默认值 + `log::warn`，且**不改写**
 //! 原文件（坏文件留待人工或后续版本修复）。写入：同目录 tmp + rename 原子替换，
@@ -80,6 +80,9 @@ pub struct SettingsFile {
     /// ⌘L 锁屏的排除应用名单（默认空；这些应用里不接管 ⌘L）。
     #[serde(default)]
     pub lock_screen_excluded: Vec<ExcludedApp>,
+    /// 用户跳过的版本（提示条对该版本不再出现；出更新版本重新提示）。
+    #[serde(default)]
+    pub skipped_version: Option<String>,
 }
 
 /// serde 缺字段默认值：自动检查更新默认开启。
@@ -99,6 +102,7 @@ impl Default for SettingsFile {
             finder_cut: false,
             lock_screen: false,
             lock_screen_excluded: Vec::new(),
+            skipped_version: None,
         }
     }
 }
@@ -183,6 +187,7 @@ mod tests {
             finder_cut: false,
             lock_screen: false,
             lock_screen_excluded: Vec::new(),
+            skipped_version: None,
         };
         save(dir.path(), &custom).unwrap();
         assert_eq!(load(dir.path()), custom);
@@ -226,6 +231,7 @@ mod tests {
             finder_cut: false,
             lock_screen: false,
             lock_screen_excluded: Vec::new(),
+            skipped_version: None,
         };
         let text = toml::to_string(&f).unwrap();
         assert!(text.contains("palette_hotkey = \"alt+Space\""), "{text}");
@@ -419,5 +425,28 @@ mod tests {
         save(dir.path(), &custom).unwrap();
         let loaded = load(dir.path());
         assert_eq!(loaded, custom, "显式 true + 排除名单完整往返");
+    }
+
+    #[test]
+    fn skipped_version_defaults_none_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(SettingsFile::default().skipped_version, None);
+        assert_eq!(load(dir.path()).skipped_version, None, "无文件 = 未跳过");
+        let raw = "font_size = \"large\"\n";
+        let f = path(dir.path());
+        std::fs::write(&f, raw).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded.skipped_version, None, "缺字段必须为 None");
+        assert_eq!(loaded.font_size, FontSize::Large, "缺字段不得回退整份默认");
+
+        let file = SettingsFile {
+            skipped_version: Some("2.9.0".into()),
+            ..SettingsFile::default()
+        };
+        save(dir.path(), &file).unwrap();
+        assert_eq!(load(dir.path()), file, "跳过版本完整往返");
+
+        std::fs::write(&f, "not toml = [").unwrap();
+        assert_eq!(load(dir.path()).skipped_version, None, "损坏文件回落默认");
     }
 }

@@ -160,10 +160,13 @@ bash scripts/bench.sh /tmp/mce-bench 1000000   # 六项:首扫/查询 P99/拼音
 - 版本号：`Cargo.toml` 的 `[workspace.package].version`（写入 `Info.plist` 与 DMG 文件名）。
 - 本地开发：`bash scripts/bundle.sh` 默认 ad-hoc 签名。
 - Developer ID 构建：`MACEEVERYTHING_SIGN_IDENTITY="Developer ID Application: ..." bash scripts/bundle.sh`（hardened runtime + timestamp）。
-- 一键发布：`bash scripts/release.sh`（ZIP 公证 → staple App → 生成 DMG → 签名/公证/staple → SHA256）。
+- 一键发布：`bash scripts/release.sh`（ZIP 公证 → staple App → 用 stapled App 重打分发 ZIP（带 `.zip.sha256`）并检查 25 MiB 上限 → 生成 DMG → 签名/公证/staple → SHA256；末尾打印可直接粘贴的 `version.json` 清单条目，含 `version`/`size`/`sha256`/`url`，`date` 与中英文 `notes` 另行填写）。
 - 公证凭据：优先 keychain profile（默认 `maceverything-notary`；先执行 `xcrun notarytool store-credentials`），钥匙串锁定时回落到 `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD`。
-- 产物：`release/macEverything-<version>.dmg`（+ `.sha256`）与 `.zip`（公证中间产物）。
+- 产物：`release/macEverything-<version>.dmg`（+ `.sha256`）与 `release/macEverything-<version>.zip`（stapled 分发包，供应用内更新；+ `.zip.sha256`）。
 - 验收：`spctl --assess --type execute`（App）、`spctl --assess --type open --context context:primary-signature`（DMG）、`xcrun stapler validate`、`hdiutil verify`。
+- 站点仓发版（按站点仓 `README.md`「版本来源」）：把 DMG、ZIP 与 `.sha256` 复制到站点仓 `downloads/`；在 `version.json` 的 `releases` 顶部加条目（`version`、`date`、`size`、`sha256`、`url`、可选 `min_macos`、中英文 `notes`），保留最近 5 条；顶层 `version` 与 `releases[0].version` 一致。提高 `LSMinimumSystemVersion` 时同步填 `min_macos`。中英文 `notes` 条数须与更新日志页 `/changelog/`、`/en/changelog/` 对应版本一致——`check_seo.py` 对照校验，但页面缺该版本段时会静默跳过，所以同步保留更新日志页。另同步首页硬编码区块（公告条 `announce.text`、`whats-new`、下载区版本/大小/校验值、各页页脚版本），改 `assets/` 资源时 bump `?v=`。`python3 scripts/check_seo.py` 校验清单与文件一致。
+- 25 MiB 上限：Cloudflare Pages 单文件上限 25 MiB（不随计划放宽），`release.sh` 超限即失败。超限时迁移到 R2：站点 `wrangler.toml` 加 `[[r2_buckets]]`，`functions/downloads/[[path]].js` 改为从 R2 流式读取（补 HEAD、Range/206、404）；下载 URL 不变，应用与清单无需改动。
+- 更新验收：`MACEEVERYTHING_UPDATE_URL=https://<host>/version.json cargo run -p macEverything-app` 可指向测试清单；应用内安装只在 Developer ID 签名且位于可写位置的 `.app` 上可用。
 
 ## v2 方向(未排期)
 

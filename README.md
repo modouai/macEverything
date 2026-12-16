@@ -27,6 +27,7 @@ Coverage: your home directory, `/Applications` and local external volumes (netwo
 - **Directory Assist (experimental)**: when another app opens a save or open dialog, a folder search field appears next to it — ↵ jumps the dialog there (off by default; needs the Device Control and Data Access permission)
 - **Finder ⌘X Cut (experimental)**: ⌘X cuts files in Finder; ⌘V moves them. Esc cancels (off by default; needs the Device Control and Data Access permission)
 - **⌘L Lock Screen (experimental)**: ⌘L locks the screen system-wide, with an editable per-app exclusion list (off by default; needs the Device Control and Data Access permission)
+- **In-app updates**: when a new version is available, the floating bar and results window show a hint; download, install and relaunch in one step
 - **Bilingual UI**: English / 简体中文, follows the system by default
 
 ## Floating bar (⌥Space)
@@ -175,7 +176,7 @@ An FSEvents event is only a hint that something changed. The daemon re-reads tha
 ┌────────────────────────────────────────────┐
 │ app · eframe/egui                          │
 │ floating bar · results window · tray       │
-│ hotkeys · autostart · update check         │
+│ hotkeys · autostart · in-app updates       │
 └──────────────────┬─────────────────────────┘
                    │ Unix socket · length-prefixed JSON
                    │ crates/protocol + crates/client
@@ -196,7 +197,7 @@ An FSEvents event is only a hint that something changed. The daemon re-reads tha
 | `protocol` | Wire contract: messages, codec, validation, version |
 | `client` | Connection, on-demand `stat`, offline fallback, status constants |
 | `cli` | Daemon host + `start/stop/query/status/exclude` with `--json` |
-| `app` | GUI: floating bar, results window, tray, hotkeys, autostart, update check, Directory Assist |
+| `app` | GUI: floating bar, results window, tray, hotkeys, autostart, in-app updates, Directory Assist |
 
 ## For developers
 
@@ -231,7 +232,7 @@ crates/
 ├── protocol/  wire contract (messages, codec, validation, version)
 ├── client/    connection · on-demand stat · offline fallback
 ├── cli/       daemon + start/stop/query/status/exclude (+ --json)
-└── app/       eframe/egui UI · tray · hotkeys · autostart · update check
+└── app/       eframe/egui UI · tray · hotkeys · autostart · in-app updates
 docs/          architecture · usage · development · specs
 scripts/       bundle · release · bench · parity-check · memory watch
 ```
