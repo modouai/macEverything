@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -28,8 +28,7 @@ use objc2_foundation::{
 use super::ax_ffi::{self, attr};
 use super::cg_events;
 use super::finder_cut::{
-    self, classify_key, CutPhase, FocusKind, KeyKind, Mods, PhaseTag, TapDecision, TickEvent,
-    Tracker,
+    self, CutPhase, FocusKind, KeyKind, Mods, PhaseTag, TapDecision, TickEvent, Tracker,
 };
 
 /// 用户开关 ∧ 授权(主线程写)。
@@ -40,6 +39,9 @@ static FRONT_FINDER: AtomicBool = AtomicBool::new(false);
 static FRONT_PID: AtomicI32 = AtomicI32::new(0);
 /// 剪切相位原子字(`CutPhase::pack`)。
 static PHASE: AtomicU64 = AtomicU64::new(0);
+/// 主线程解析出的 ⌘X / ⌘V 键码（tap 线程只读）。
+static KEY_CUT: AtomicU16 = AtomicU16::new(finder_cut::KEY_X_ANSI);
+static KEY_PASTE: AtomicU16 = AtomicU16::new(finder_cut::KEY_V_ANSI);
 /// 轮询链代际(重新剪切/消费时递增,旧链自行作废)。
 static ARM_SEQ: AtomicU64 = AtomicU64::new(0);
 /// tap 线程一次性启动闸。
@@ -98,6 +100,8 @@ pub fn start() -> bool {
         log::warn!("finder-cut: 非主线程 start 调用");
         return false;
     };
+    refresh_keymap();
+    install_input_source_observer();
     install_observer(mtm);
     ENABLED.store(true, Ordering::SeqCst);
     note_frontmost();
@@ -219,6 +223,7 @@ fn note_frontmost() {
         log::debug!("finder-cut: 前台访达 pid={pid}");
         maybe_schedule_retry();
     }
+    refresh_keymap();
     signal_tap_thread();
 }
 
@@ -408,13 +413,14 @@ fn on_key_down(event: *mut c_void) -> *mut c_void {
     }
 
     let mods = mods_from_flags(cg_events::event_flags(event));
-    // 便宜的先判:修饰位不匹配直接放行——在访达里打字时不做布局翻译、
+    // 便宜的先判:修饰位不匹配直接放行——在访达里打字时不做查表、
     // 也不发 AX 查询(否则每个 x/v 键都会打一次 AX 往返)。
     let kind = if mods.command_only() {
-        let kind = classify_key(
-            translate_char(keycode, cg_events::event_keyboard_type(event)),
-            keycode,
-        );
+        let keymap = finder_cut::KeyMap {
+            cut: KEY_CUT.load(Ordering::SeqCst),
+            paste: KEY_PASTE.load(Ordering::SeqCst),
+        };
+        let kind = finder_cut::classify_keycode(keymap, keycode);
         if !matches!(kind, KeyKind::Cut | KeyKind::Paste) {
             return event;
         }
@@ -635,16 +641,21 @@ fn probe_log(type_: u32, event: *mut c_void) {
     }
     let keycode = cg_events::event_keycode(event);
     let flags = cg_events::event_flags(event);
-    let translated = translate_char(keycode, cg_events::event_keyboard_type(event));
-    let kind = classify_key(translated, keycode);
+    let keymap = finder_cut::KeyMap {
+        cut: KEY_CUT.load(Ordering::SeqCst),
+        paste: KEY_PASTE.load(Ordering::SeqCst),
+    };
+    let kind = finder_cut::classify_keycode(keymap, keycode);
     if kind == KeyKind::Other {
         return;
     }
     let started = std::time::Instant::now();
     let focus = focus_kind();
     log::info!(
-        "finder-cut 探针: keyDown code={keycode} flags={flags:#x} auto={} translated={translated:?} kind={kind:?} focus={focus:?} pbgen={} ax={:?}",
+        "finder-cut 探针: keyDown code={keycode} flags={flags:#x} auto={} kind={kind:?} keymap=({},{}) focus={focus:?} pbgen={} ax={:?}",
         cg_events::event_autorepeat(event),
+        keymap.cut,
+        keymap.paste,
         pasteboard_generation(),
         started.elapsed()
     );
@@ -701,11 +712,22 @@ extern "C" {
     fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *mut c_void;
     fn TISGetInputSourceProperty(src: *mut c_void, key: *const c_void) -> *const c_void;
     static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    static kTISNotifySelectedKeyboardInputSourceChanged: *const c_void;
+    fn LMGetKbdType() -> u8;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+    fn CFNotificationCenterAddObserver(
+        center: *mut c_void,
+        observer: *const c_void,
+        callback: extern "C" fn(*mut c_void, *mut c_void, *const c_void, *mut c_void, *mut c_void),
+        name: *const c_void,
+        object: *const c_void,
+        suspension_behavior: u32,
+    );
 }
 
 const KUC_KEY_ACTION_DOWN: u16 = 0;
@@ -764,9 +786,60 @@ fn current_layout_data() -> Option<LayoutData> {
     layout_data_from(ascii)
 }
 
-/// 键码 → 按住 ⌘ 时输入的字符;布局读不到(中文输入法等)→ None(调用方回落 ANSI)。
-fn translate_char(keycode: u16, keyboard_type: u32) -> Option<char> {
-    let layout = current_layout_data()?;
+/// 主线程刷新键码表。macOS 27 的 TISGetInputSourceProperty 内部断言主队列
+/// (dispatch_assert_queue)，tap 线程调用会 SIGTRAP；布局翻译全部留在主线程。
+fn refresh_keymap() {
+    let layout = current_layout_data();
+    // SAFETY:LMGetKbdType 为无参 Carbon 查询;本函数仅在主线程调用。
+    let kbd_type = u32::from(unsafe { LMGetKbdType() });
+    let map = finder_cut::keymap_from_translator(|code| {
+        layout
+            .as_ref()
+            .and_then(|data| translate_with_layout(data, code, kbd_type))
+    });
+    KEY_CUT.store(map.cut, Ordering::SeqCst);
+    KEY_PASTE.store(map.paste, Ordering::SeqCst);
+    if PROBE.load(Ordering::SeqCst) {
+        log::info!(
+            "finder-cut 探针: keymap cut={} paste={}",
+            map.cut,
+            map.paste
+        );
+    }
+}
+
+extern "C" fn on_input_source_changed(
+    _center: *mut c_void,
+    _observer: *mut c_void,
+    _name: *const c_void,
+    _object: *mut c_void,
+    _info: *mut c_void,
+) {
+    dispatch2::DispatchQueue::main().exec_async(refresh_keymap);
+}
+
+/// 注册输入源切换观察者(主线程一次),同 app 内切布局也刷新键码表。
+fn install_input_source_observer() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // SAFETY:回调为无捕获 C 函数指针；分布式中心单例；名称常量来自 HIToolbox。
+    unsafe {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDistributedCenter(),
+            std::ptr::null(),
+            on_input_source_changed,
+            kTISNotifySelectedKeyboardInputSourceChanged,
+            std::ptr::null(),
+            4, // CFNotificationSuspensionBehaviorDeliverImmediately
+        );
+    }
+    log::info!("finder-cut: 输入源变更观察者已注册");
+}
+
+/// 键码 → 按住 ⌘ 时输入的字符；布局读不到(中文输入法等)→ None(调用方回落 ANSI)。
+fn translate_with_layout(layout: &LayoutData, keycode: u16, keyboard_type: u32) -> Option<char> {
     let mut dead: u32 = 0;
     let mut chars = [0u16; 4];
     let mut len: usize = 0;

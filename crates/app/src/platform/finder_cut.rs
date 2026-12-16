@@ -37,6 +37,53 @@ pub enum KeyKind {
     Other,
 }
 
+/// 主线程预解析出的键码表（布局翻译一次算好；tap 线程只读原子，不调 TIS/UCKeyTranslate）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyMap {
+    pub cut: u16,
+    pub paste: u16,
+}
+
+#[allow(dead_code)]
+impl Default for KeyMap {
+    fn default() -> Self {
+        Self {
+            cut: KEY_X_ANSI,
+            paste: KEY_V_ANSI,
+        }
+    }
+}
+
+/// 从「键码 → 按住 ⌘ 时输入的字符」翻译器解析键码表：命中 x/v 的键码；
+/// 翻译器恒 None（布局不可用）时回落 ANSI 键码。
+#[allow(dead_code)]
+pub fn keymap_from_translator<F: FnMut(u16) -> Option<char>>(mut translate: F) -> KeyMap {
+    let mut map = KeyMap::default();
+    for code in 0u16..128 {
+        match classify_key(translate(code), code) {
+            KeyKind::Cut => map.cut = code,
+            KeyKind::Paste => map.paste = code,
+            _ => {}
+        }
+    }
+    map
+}
+
+/// 键码 → 键种（tap 线程用；Esc 恒 0x35）。
+#[allow(dead_code)]
+pub fn classify_keycode(keymap: KeyMap, keycode: u16) -> KeyKind {
+    if keycode == KEY_ESCAPE {
+        KeyKind::Escape
+    } else if keycode == keymap.cut {
+        KeyKind::Cut
+    } else if keycode == keymap.paste {
+        KeyKind::Paste
+    } else {
+        KeyKind::Other
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
@@ -304,6 +351,46 @@ mod tests {
         // Esc 恒 0x35,不参与字符比较。
         assert_eq!(classify_key(Some('x'), KEY_ESCAPE), KeyKind::Escape);
         assert_eq!(classify_key(None, KEY_ESCAPE), KeyKind::Escape);
+    }
+
+    /// 主线程键码表解析：布局翻译命中 x/v；翻译器恒 None 回落 ANSI。
+    /// 突变「忽略翻译结果(恒默认)」→ Dvorak 断言必红。
+    #[test]
+    fn keymap_from_translator_layout_and_fallback() {
+        // Dvorak 式:物理 7 打 q、11 打 x、9 打 v。
+        let dvorak = keymap_from_translator(|code| match code {
+            7 => Some('q'),
+            11 => Some('x'),
+            9 => Some('v'),
+            _ => None,
+        });
+        assert_eq!(dvorak, KeyMap { cut: 11, paste: 9 });
+        // 布局能力不可用:回落 ANSI 默认。
+        assert_eq!(keymap_from_translator(|_| None), KeyMap::default());
+        assert_eq!(
+            KeyMap::default(),
+            KeyMap {
+                cut: KEY_X_ANSI,
+                paste: KEY_V_ANSI
+            }
+        );
+    }
+
+    /// 键码表分类:Esc 恒 Escape(优先于 cut/paste),命中表项归 Cut/Paste,其余 Other。
+    /// 突变「Esc 判断放最后」→ 首条必红。
+    #[test]
+    fn classify_keycode_table() {
+        let map = KeyMap { cut: 11, paste: 12 };
+        assert_eq!(classify_keycode(map, KEY_ESCAPE), KeyKind::Escape);
+        assert_eq!(classify_keycode(map, 11), KeyKind::Cut);
+        assert_eq!(classify_keycode(map, 12), KeyKind::Paste);
+        assert_eq!(classify_keycode(map, 7), KeyKind::Other);
+        assert_eq!(classify_keycode(map, KEY_C_ANSI), KeyKind::Other);
+        let esc_cut = KeyMap {
+            cut: KEY_ESCAPE,
+            paste: KEY_V_ANSI,
+        };
+        assert_eq!(classify_keycode(esc_cut, KEY_ESCAPE), KeyKind::Escape);
     }
 
     /// AX 焦点分类:文本族 role 且 AXValue 可写才算文本;读不到 role 按文本(放行)。
