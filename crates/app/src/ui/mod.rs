@@ -1560,18 +1560,19 @@ impl App {
                 TrayMsg::PanelAssistAuth => {
                     // 待授权项(design §3.2):深链系统设置辅助功能面板;
                     // 失败静默(面板未装/链接失效时无害)。
-                    log::info!("托盘:保存面板助手去授权,打开系统设置");
+                    log::info!("托盘:辅助功能去授权,打开系统设置");
                     platform::open_accessibility_settings();
                     // 用户可能授权后直接回到别的 app:起一次性轮询线程唤醒
                     // 全隐的本进程,否则授权后功能要等下次主动交互才生效。
-                    let (save_panel, save_cut) = {
+                    let (save_panel, save_cut, save_lock) = {
                         let s = self.shared();
                         (
                             s.settings.file.save_panel_assist,
                             s.settings.file.finder_cut,
+                            s.settings.file.lock_screen,
                         )
                     };
-                    if (save_panel || save_cut) && !platform::panel_assist_trusted() {
+                    if (save_panel || save_cut || save_lock) && !platform::panel_assist_trusted() {
                         spawn_panel_trust_watcher(ctx);
                     }
                 }

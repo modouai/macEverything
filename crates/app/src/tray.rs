@@ -2,8 +2,8 @@
 //!
 //! 形态:菜单栏常驻图标(代码生成 RGBA,免 asset 文件);**左键** = 唤起/隐藏悬浮条
 //! (切换语义);**右键** = 菜单[引擎状态(§7 表六态)/⚠ N 个目录未收录(有缺口才挂)/
-//! ── / 打开搜索 / 打开完整窗口 / ── / 开机自启(勾选)/ 保存面板助手待授权…(开关开
-//! 且未授权才挂,点击跳系统设置)/ 设置… / 检查更新… / ── / 退出]。
+//! ── / 打开搜索 / 打开完整窗口 / ── / 开机自启(勾选)/ 待授权…(保存面板助手 /
+//! 访达剪切 / ⌘L 锁屏任一开关开且未授权才挂,点击跳系统设置)/ 设置… / 检查更新… / ── / 退出]。
 //! 结构与 `settings-visual.md` §4.2 一致;「设置…」打开 v2.1 设置窗口(与齿轮同路径)。
 //! 状态项在「未运行」时可点击拉起引擎;状态项与缺口项随引擎快照动态刷新。
 //!
@@ -60,7 +60,7 @@ mod ids {
     pub const OPEN_SEARCH: &str = "open-search";
     pub const OPEN_WINDOW: &str = "open-window";
     pub const AUTOSTART: &str = "autostart";
-    /// 保存面板助手待授权项(开关开且未授权才挂;点击 → 系统设置辅助功能面板)。
+    /// 待授权项(三项功能任一开关开且未授权才挂;点击 → 系统设置辅助功能面板)。
     pub const PANEL_ASSIST: &str = "panel-assist-auth";
     pub const SETTINGS: &str = "settings";
     pub const CHECK_UPDATE: &str = "check-update";
@@ -92,8 +92,7 @@ pub enum TrayMsg {
     /// 菜单「开机自启」(Task 20:真实注册态;muda 已按点击翻转勾选,成败由
     /// `ui::drain_tray` 经 `autostart::apply_user_choice` 校准)。
     ToggleAutostart,
-    /// 菜单「保存面板助手待授权…」:打开系统设置辅助功能面板(design §3.2;
-    /// 仅 log,不弹窗)。
+    /// 待授权项:打开系统设置辅助功能面板(design §3.2;仅 log,不弹窗)。
     PanelAssistAuth,
     /// 菜单「设置…」:打开设置窗口(v2.1;与完整窗口齿轮同一开窗路径)。
     OpenSettings,
@@ -156,13 +155,19 @@ fn dispatch(menu_id: &MenuId) -> Option<TrayMsg> {
     })
 }
 
-/// 待授权项文案(两项功能共用同一辅助功能权限;无待办 = None)。
-pub fn auth_label(panel_pending: bool, cut_pending: bool) -> Option<&'static str> {
-    match (panel_pending, cut_pending) {
-        (true, false) => Some(i18n::s().tray_panel_assist_auth),
-        (false, true) => Some(i18n::s().tray_finder_cut_auth),
-        (true, true) => Some(i18n::s().tray_auth_both),
-        (false, false) => None,
+/// 待授权项文案（三项功能共用同一辅助功能权限；无待办 = None）。
+/// 仅一项待办用各自文案；≥2 项用通用计数文案。
+pub fn auth_label(panel_pending: bool, cut_pending: bool, lock_pending: bool) -> Option<String> {
+    let count = [panel_pending, cut_pending, lock_pending]
+        .iter()
+        .filter(|p| **p)
+        .count();
+    match count {
+        0 => None,
+        1 if panel_pending => Some(i18n::s().tray_panel_assist_auth.to_owned()),
+        1 if cut_pending => Some(i18n::s().tray_finder_cut_auth.to_owned()),
+        1 => Some(i18n::s().tray_lock_screen_auth.to_owned()),
+        n => Some(crate::i18n::format::tray_auth_pending(n)),
     }
 }
 
@@ -183,11 +188,11 @@ pub struct TrayRuntime {
     /// 「开机自启」勾选项(勾选态 = 真实注册态;Task 20 起,操作成败在
     /// `ui::drain_tray` 里校准——muda 只按点击翻转,不反映注册结果)。
     autostart: CheckMenuItem,
-    /// 「保存面板助手待授权…」条件项(启动时按「开关开且未授权」定案;
-    /// None = 已授权或功能关闭,不挂)。
+    /// 待授权条件项(启动时按「开关开且未授权」定案;
+    /// None = 已授权或三项功能全关,不挂)。
     panel_assist: Option<MenuItem>,
     /// 待授权项条件（install 时定案；语言切换时按当前语言重算文案）。
-    auth_pending: (bool, bool),
+    auth_pending: (bool, bool, bool),
     /// 「设置…」静态项(语言切换后 `relabel` 原地改写文案)。
     settings: MenuItem,
     /// 「检查更新…」动态项。
@@ -236,8 +241,12 @@ impl TrayRuntime {
         self.open_window.set_text(s.tray_open_window);
         self.autostart.set_text(s.tray_autostart);
         if let Some(item) = &self.panel_assist {
-            if let Some(label) = auth_label(self.auth_pending.0, self.auth_pending.1) {
-                item.set_text(label);
+            if let Some(label) = auth_label(
+                self.auth_pending.0,
+                self.auth_pending.1,
+                self.auth_pending.2,
+            ) {
+                item.set_text(label.as_str());
             }
         }
         self.settings.set_text(s.tray_settings);
@@ -340,13 +349,14 @@ pub fn install(ctx: &egui::Context, paths: DaemonPaths) -> anyhow::Result<TrayRu
         None,
     );
     let settings = MenuItem::with_id(ids::SETTINGS, s.tray_settings, true, None);
-    // 保存面板助手待授权项(启动时定案,条件 = 开关开且未授权;design §3.2 只给
+    // 待授权项(启动时定案,条件 = 三项功能任一开关开且未授权;design §3.2 只给
     // 菜单入口,不弹窗)。插入在「设置…」之前(缺口项同款 index 插入法)。
     let settings_now = crate::settings::load(&paths.data_dir);
     let trusted_now = crate::platform::panel_assist_trusted();
     let panel_pending = settings_now.save_panel_assist && !trusted_now;
     let cut_pending = settings_now.finder_cut && !trusted_now;
-    let pending_label = auth_label(panel_pending, cut_pending);
+    let lock_pending = settings_now.lock_screen && !trusted_now;
+    let pending_label = auth_label(panel_pending, cut_pending, lock_pending);
     let update_item = MenuItem::with_id(ids::CHECK_UPDATE, s.tray_check_update, true, None);
     let quit = MenuItem::with_id(ids::QUIT, s.tray_quit, true, None);
     let sep1 = PredefinedMenuItem::separator();
@@ -368,7 +378,7 @@ pub fn install(ctx: &egui::Context, paths: DaemonPaths) -> anyhow::Result<TrayRu
     ])
     .map_err(|e| anyhow::anyhow!("托盘菜单构建失败: {e}"))?;
     let panel_assist = if let Some(label) = pending_label {
-        let item = MenuItem::with_id(ids::PANEL_ASSIST, label, true, None);
+        let item = MenuItem::with_id(ids::PANEL_ASSIST, label.as_str(), true, None);
         // index 6 = 「设置…」当前位置:插到它前面,仍在「自启+设置+更新」组内。
         if let Err(err) = menu.insert(&item, 6) {
             log::warn!("托盘待授权项挂载失败: {err}");
@@ -417,7 +427,7 @@ pub fn install(ctx: &egui::Context, paths: DaemonPaths) -> anyhow::Result<TrayRu
         gaps_item: None,
         autostart,
         panel_assist,
-        auth_pending: (panel_pending, cut_pending),
+        auth_pending: (panel_pending, cut_pending, lock_pending),
         settings,
         update_item,
         applied_update: UpdatePhase::Idle,
@@ -736,20 +746,32 @@ mod tests {
         assert_eq!(dispatch(&MenuId::new("other")), None, "未知 id 忽略");
     }
 
-    /// 待授权项文案按组合取:仅目录助手/仅 ⌘X 剪切/两者都有。
-    /// 突变「cut 分支恒返回 panel 文案」→ 第二条断言必红。
+    /// 待授权项文案三项组合：仅一项用各自文案；≥2 项用通用计数文案。
+    /// 突变「(false,false,true) 返回 panel 文案」→ 第三条断言必红。
     #[test]
     fn auth_label_by_combination() {
+        let s = i18n::s();
+        assert_eq!(auth_label(false, false, false), None);
         assert_eq!(
-            auth_label(true, false),
-            Some(i18n::s().tray_panel_assist_auth)
+            auth_label(true, false, false),
+            Some(s.tray_panel_assist_auth.to_owned())
         );
         assert_eq!(
-            auth_label(false, true),
-            Some(i18n::s().tray_finder_cut_auth)
+            auth_label(false, true, false),
+            Some(s.tray_finder_cut_auth.to_owned())
         );
-        assert_eq!(auth_label(true, true), Some(i18n::s().tray_auth_both));
-        assert_eq!(auth_label(false, false), None);
+        assert_eq!(
+            auth_label(false, false, true),
+            Some(s.tray_lock_screen_auth.to_owned())
+        );
+        assert_eq!(
+            auth_label(true, true, false),
+            Some(crate::i18n::format::tray_auth_pending(2))
+        );
+        assert_eq!(
+            auth_label(true, true, true),
+            Some(crate::i18n::format::tray_auth_pending(3))
+        );
     }
 
     /// 图标位图:尺寸、圆角透明、底色与放大镜(镜圈/手柄)各自命中。

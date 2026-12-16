@@ -39,8 +39,6 @@ pub fn cut_hud(n: usize) -> String {
 }
 
 /// 托盘待授权项通用计数（≥2 项）：“2 项功能待授权…” / “2 features need permission…”。
-// 由托盘聚合在后续任务接入
-#[allow(dead_code)]
 pub fn tray_auth_pending(n: usize) -> String {
     match lang() {
         Lang::ZhHans => format!("{n} 项功能待授权…"),

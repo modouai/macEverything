@@ -111,7 +111,6 @@ catalog! {
         / "Once enabled, ⌘X in Finder cuts files and ⌘V moves instead of copies. ⌘X in a text field still cuts text. Requires \"Device Control and Data Access\" permission; you can turn it off in System Settings → Privacy & Security → Device Control and Data Access.",
     hud_cut_cancelled: "已取消剪切" / "Cut cancelled",
     tray_finder_cut_auth: "访达剪切待授权…" / "Finder Cut Needs Permission…",
-    tray_auth_both: "2 项功能待授权…" / "2 Features Need Permission…",
     // ⌘L 锁屏（设置行 + 确认模态 + 排除应用 + 托盘待授权）
     row_lock_screen: "⌘L 锁屏" / "⌘L Lock Screen",
     row_lock_screen_desc: "全局：按 ⌘L 立即锁定屏幕。排除名单里的应用保留原生 ⌘L。"
