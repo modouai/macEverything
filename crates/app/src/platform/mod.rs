@@ -819,6 +819,11 @@ pub fn lock_screen_probe_start() {
 }
 
 /// 应用选择器（仅 `.app`；主线程；取消/失败 = None）。非 macOS = None。
+///
+/// 须在主线程、且不在 winit 事件处理回调内调用：在 egui 绘制回调里直接
+/// `NSOpenPanel::runModal()` 实测触发 winit 0.30.13 事件重入 panic
+/// （event_handler.rs:135）。设置页调用点因此经主队列 `exec_async` 延后到当前
+/// 事件回调返回之后。
 pub fn pick_application() -> Option<crate::settings::ExcludedApp> {
     #[cfg(target_os = "macos")]
     {

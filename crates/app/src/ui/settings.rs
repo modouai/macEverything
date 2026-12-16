@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -2047,12 +2048,36 @@ fn apply_lock_screen(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: 
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
-/// 「＋ 添加应用…」：主线程弹应用选择器（锁外），去重后写盘并触发运行时同步。
+/// 排除应用选择器在途标记（同一时刻至多一个选择器/主队列待执行）。
+static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 主队列 block 结束时复位在途标记（含提前返回/取消）。
+struct PickerGuard;
+
+impl Drop for PickerGuard {
+    fn drop(&mut self) {
+        PICKER_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 「＋ 添加应用…」：主队列投递原生应用选择器（锁外），选中后去重写盘并触发运行时同步。
+///
+/// 原生选择器是模态嵌套 run loop；不能在 egui 绘制/winit 事件处理回调内同步调用
+/// （winit 禁止事件重入，会 panic abort）。投递主队列，待本帧返回后执行。
 fn apply_lock_excluded_add(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
-    let Some(app) = platform::pick_application() else {
+    if PICKER_ACTIVE.swap(true, Ordering::SeqCst) {
+        log::info!("⌘L 锁屏排除应用选择器已在途,忽略重复请求");
         return;
-    };
-    apply_lock_excluded_edit(shared, ctx, |state| state.add_lock_excluded(app));
+    }
+    let shared = Arc::clone(shared);
+    let ctx = ctx.clone();
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let _guard = PickerGuard;
+        let Some(app) = platform::pick_application() else {
+            return;
+        };
+        apply_lock_excluded_edit(&shared, &ctx, |state| state.add_lock_excluded(app));
+    });
 }
 
 fn apply_lock_excluded_remove(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, bundle_id: &str) {

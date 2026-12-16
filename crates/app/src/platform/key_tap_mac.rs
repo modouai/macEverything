@@ -1289,6 +1289,10 @@ unsafe fn sac_lock_screen_immediate() -> Option<i32> {
 // —— 应用选择器(锁屏排除名单用) ——
 
 /// 选一个 `.app` → (bundle ID, 显示名)；取消/非应用/无 bundle ID → None。
+///
+/// 须在主线程、且不在 winit 事件处理回调内调用：在 egui 绘制回调里直接
+/// `NSOpenPanel::runModal()` 实测触发 winit 0.30.13 事件重入 panic
+/// （event_handler.rs:135）；设置页调用点经主队列 `exec_async` 延后执行。
 pub fn pick_application() -> Option<ExcludedApp> {
     let mtm = MainThreadMarker::new()?;
     NSApplication::sharedApplication(mtm).activate();
@@ -1300,6 +1304,9 @@ pub fn pick_application() -> Option<ExcludedApp> {
     // SAFETY:UTTypeApplication 为 UniformTypeIdentifiers 框架的进程生命周期静态量,只读借用。
     let app_type = unsafe { UTTypeApplication };
     panel.setAllowedContentTypes(&NSArray::from_slice(&[app_type]));
+    // 默认定位到 /Applications（用户添加的通常是已安装应用）。
+    let apps = NSURL::fileURLWithPath(&NSString::from_str("/Applications"));
+    panel.setDirectoryURL(Some(&apps));
     let response = panel.runModal();
     if response != NSModalResponseOK {
         log::info!("应用选择器:未确认(response={response})");
