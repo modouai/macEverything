@@ -104,6 +104,11 @@ fn main() -> anyhow::Result<()> {
         platform::finder_cut_probe_start();
     }
 
+    // ⌘L 锁屏 M0 探针:仅显式环境变量启用(逐键日志 + 锁屏触发)。
+    if std::env::var("MCE_LOCK_SCREEN_PROBE").as_deref() == Ok("1") {
+        platform::lock_screen_probe_start();
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("macEverything")

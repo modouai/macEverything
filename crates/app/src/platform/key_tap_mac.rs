@@ -1,18 +1,18 @@
-//! 访达 ⌘X 剪切运行时(macOS):会话级事件 tap 线程、AX 焦点查询、键位翻译、
-//! 前台观察者、剪贴板轮询与 X/V/Esc 决策、HUD。
+//! 访达 ⌘X 剪切与 ⌘L 锁屏共用的键盘钩子运行时(macOS):会话级事件 tap 线程、
+//! AX 焦点查询、键位翻译、前台观察者、剪贴板轮询与 X/V/Esc 决策、锁屏触发、HUD。
 //!
 //! 线程模型:
 //! - tap 线程(常驻 runloop):拥有事件 tap。回调内只做原子读、键位/修饰键比对、
 //!   一次同步 AX 焦点查询(0.1s 上限)、合成键;不读剪贴板内容、不取锁。
-//! - 主线程:GUI、剪贴板、HUD。
+//! - 主线程:GUI、剪贴板、HUD、锁屏、前台观察者。
 //!
-//! SAFETY:raw FFI(事件 tap 经 cg_events、Carbon 键位翻译)只在本模块 unsafe
-//! 块内;对外只暴露安全函数。
+//! SAFETY:raw FFI(事件 tap 经 cg_events、Carbon 键位翻译、私有锁屏符号)只在本
+//! 模块 unsafe 块内;对外只暴露安全函数。
 #![allow(non_upper_case_globals)]
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,34 +21,44 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSFloatingWindowLevel, NSImage, NSImageView,
-    NSPasteboard, NSScreen, NSTextField, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSFloatingWindowLevel, NSImage,
+    NSImageView, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSScreen, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSNotification, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize,
-    NSString, NSURL,
+    NSActivityOptions, NSArray, NSBundle, NSNotification, NSObject, NSPoint, NSProcessInfo, NSRect,
+    NSSize, NSString, NSURL,
 };
+use objc2_uniform_type_identifiers::UTTypeApplication;
 
 use super::ax_ffi::{self, attr};
 use super::cg_events;
 use super::finder_cut::{
     self, CutPhase, FocusKind, KeyKind, Mods, PhaseTag, TapDecision, TickEvent, Tracker,
 };
+use super::lock_screen;
+use super::KeyHookConfig;
+use crate::settings::ExcludedApp;
 
-/// 用户开关 ∧ 授权(主线程写)。
-static ENABLED: AtomicBool = AtomicBool::new(false);
-/// 前台是否访达(前台观察者写)。
+/// 访达 ⌘X 剪切是否启用（开关 ∧ 授权，主线程写）。
+static FINDER_CUT_ENABLED: AtomicBool = AtomicBool::new(false);
+/// ⌘L 锁屏是否启用（开关 ∧ 授权，主线程写）。
+static LOCK_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 前台是否访达（前台观察者写）。
 static FRONT_FINDER: AtomicBool = AtomicBool::new(false);
+/// 前台是否在 ⌘L 锁屏排除名单（前台观察者/配置同步写）。
+static FRONT_EXCLUDED: AtomicBool = AtomicBool::new(false);
 /// 前台访达 pid；非访达为 0。
 static FRONT_PID: AtomicI32 = AtomicI32::new(0);
 /// 剪切相位原子字(`CutPhase::pack`)。
 static PHASE: AtomicU64 = AtomicU64::new(0);
-/// 主线程解析出的 ⌘X / ⌘V 键码（tap 线程只读）。
+/// 主线程解析出的 ⌘X / ⌘V / ⌘L 键码（tap 线程只读）。
 static KEY_CUT: AtomicU16 = AtomicU16::new(finder_cut::KEY_X_ANSI);
 static KEY_PASTE: AtomicU16 = AtomicU16::new(finder_cut::KEY_V_ANSI);
+/// 主线程解析出的 ⌘L 键码（tap 线程只读）。
+static KEY_LOCK: AtomicU16 = AtomicU16::new(finder_cut::KEY_L_ANSI);
 /// 轮询链代际(重新剪切/消费时递增,旧链自行作废)。
 static ARM_SEQ: AtomicU64 = AtomicU64::new(0);
 /// tap 线程一次性启动闸。
@@ -59,7 +69,7 @@ static TAP_OK: AtomicBool = AtomicBool::new(false);
 static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THREAD_SRC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static THREAD_RL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-/// 探针模式(逐键日志;MCE_FINDER_CUT_PROBE=1)。
+/// 探针模式(逐键日志;MCE_FINDER_CUT_PROBE=1 / MCE_LOCK_SCREEN_PROBE=1)。
 static PROBE: AtomicBool = AtomicBool::new(false);
 
 // 前台应用切换观察者(NSWorkspace 通知 → 更新前台 pid 与 tap 启用位)。
@@ -67,7 +77,7 @@ define_class!(
     // SAFETY:超类 NSObject 无子类化约束;无 ivars;方法签名与 AppKit 一致;无 Drop。
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "MaceFinderCutObserver"]
+    #[name = "MaceKeyTapObserver"]
     struct FrontObserver;
 
     impl FrontObserver {
@@ -94,6 +104,8 @@ thread_local! {
     static HUD: RefCell<Option<Hud>> = const { RefCell::new(None) };
     /// HUD 代际(显示中再次剪切时作废旧淡出链)。
     static HUD_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// ⌘L 锁屏排除名单（bundle ID 集合；主线程独占读写）。
+    static LOCK_EXCLUDED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 struct TickChain {
@@ -103,36 +115,70 @@ struct TickChain {
     last_count: usize,
 }
 
-/// 主线程调用:注册前台观察者、置启用、起 tap 线程、持 App Nap 抑制。
-/// 返回 true = tap 线程已起(是否已建 tap 取决于授权与前台,失败按日志重试);
-/// false = 线程创建/初始化失败。
-pub fn start() -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        log::warn!("finder-cut: 非主线程 start 调用");
-        return false;
-    };
-    refresh_keymap();
-    install_input_source_observer();
-    install_observer(mtm);
-    ENABLED.store(true, Ordering::SeqCst);
-    note_frontmost();
-    let ok = spawn_thread();
-    if ok {
-        begin_activity();
-        maybe_schedule_retry();
-    } else {
-        ENABLED.store(false, Ordering::SeqCst);
-        signal_tap_thread();
-    }
-    ok
+/// 清空访达 ⌘X 剪切的在途状态(关开关/部分关闭/线程启动失败时)。
+fn reset_cut_state() {
+    PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
+    ARM_SEQ.fetch_add(1, Ordering::SeqCst);
+    CHAIN.with(|c| *c.borrow_mut() = None);
+    hud_hide();
 }
 
-/// 需要时启动授权延迟生效的重试链(tap 线程在、启用中、访达前台且 tap 未建)。
+/// 同步全部键盘钩子配置（主线程；幂等）。返回 false = tap 线程未能就绪。
+pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        log::warn!("key-tap: 非主线程 key_hooks_sync 调用");
+        return false;
+    };
+    let finder_cut = cfg.finder_cut;
+    let lock_screen = cfg.lock_screen;
+    let excluded_count = cfg.lock_excluded.len();
+    install_input_source_observer();
+    refresh_keymap();
+    install_observer(mtm);
+    LOCK_EXCLUDED.with(|set| {
+        let mut set = set.borrow_mut();
+        set.clear();
+        set.extend(cfg.lock_excluded);
+    });
+    // 先重算 FRONT_*（新排除名单已就位），再发布启用位，避免 tap 线程在
+    // LOCK_ENABLED=true 与 FRONT_EXCLUDED 旧值之间的窗口期误判。
+    refresh_front_atoms();
+    FINDER_CUT_ENABLED.store(finder_cut, Ordering::SeqCst);
+    LOCK_ENABLED.store(lock_screen, Ordering::SeqCst);
+    if !finder_cut {
+        reset_cut_state();
+    }
+    log::info!("key-tap: sync cut={finder_cut} lock={lock_screen} excluded={excluded_count}");
+    let any = finder_cut || lock_screen;
+    if any {
+        note_frontmost();
+        let ok = spawn_thread();
+        if !ok {
+            FINDER_CUT_ENABLED.store(false, Ordering::SeqCst);
+            LOCK_ENABLED.store(false, Ordering::SeqCst);
+            reset_cut_state();
+            end_activity();
+            note_frontmost();
+            return false;
+        }
+        begin_activity();
+        maybe_schedule_retry();
+        true
+    } else {
+        end_activity();
+        note_frontmost(); // FRONT_* 重算并 signal tap 线程禁用 tap
+        log::info!("key-tap: 已停用");
+        true
+    }
+}
+
+fn any_enabled() -> bool {
+    FINDER_CUT_ENABLED.load(Ordering::SeqCst) || LOCK_ENABLED.load(Ordering::SeqCst)
+}
+
+/// 需要时启动授权延迟生效的重试链(tap 线程在、任一功能启用且 tap 未建)。
 fn maybe_schedule_retry() {
-    if TAP_OK.load(Ordering::SeqCst)
-        || !ENABLED.load(Ordering::SeqCst)
-        || !FRONT_FINDER.load(Ordering::SeqCst)
-    {
+    if TAP_OK.load(Ordering::SeqCst) || !any_enabled() {
         return;
     }
     if RETRY_ACTIVE.swap(true, Ordering::SeqCst) {
@@ -141,11 +187,10 @@ fn maybe_schedule_retry() {
     schedule_tap_retry(30);
 }
 
-/// 授权延迟生效的重试:唤醒 tap 线程重新 apply_tap_state,直到成功、停用、
-/// 离开访达或次数用完(离开访达期间不空烧次数,再回访达由 note_frontmost 重挂)。
+/// 授权延迟生效的重试:唤醒 tap 线程重新 apply_tap_state,直到成功、停用或次数用完。
 fn schedule_tap_retry(attempts_left: u32) {
     if attempts_left == 0 {
-        log::warn!("finder-cut: tap 创建重试耗尽;开关切换或重启 App 后重试");
+        log::warn!("key-tap: tap 创建重试耗尽;开关切换或重启 App 后重试");
         RETRY_ACTIVE.store(false, Ordering::SeqCst);
         return;
     }
@@ -154,10 +199,7 @@ fn schedule_tap_retry(attempts_left: u32) {
         return;
     };
     let _ = dispatch2::DispatchQueue::main().after(when, move || {
-        if TAP_OK.load(Ordering::SeqCst)
-            || !ENABLED.load(Ordering::SeqCst)
-            || !FRONT_FINDER.load(Ordering::SeqCst)
-        {
+        if TAP_OK.load(Ordering::SeqCst) || !any_enabled() {
             RETRY_ACTIVE.store(false, Ordering::SeqCst);
             return;
         }
@@ -166,30 +208,32 @@ fn schedule_tap_retry(attempts_left: u32) {
     });
 }
 
-/// 主线程调用:停用(禁 tap、清相位、结束 App Nap 抑制)。tap 线程常驻不销毁。
-pub fn stop() {
-    if MainThreadMarker::new().is_none() {
-        log::warn!("finder-cut: 非主线程 stop 调用");
-        return;
+/// 访达 ⌘X 剪切探针（MCE_FINDER_CUT_PROBE=1；只开剪切功能）。
+pub fn finder_cut_probe_start() {
+    PROBE.store(true, Ordering::SeqCst);
+    if !key_hooks_sync(KeyHookConfig {
+        finder_cut: true,
+        lock_screen: false,
+        lock_excluded: Vec::new(),
+    }) {
+        log::warn!("finder-cut 探针: 运行时未就绪(未授权?)");
+    } else {
+        log::info!("finder-cut 探针已启动:逐键日志 + 焦点 role + 键位翻译对照");
     }
-    ENABLED.store(false, Ordering::SeqCst);
-    PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
-    ARM_SEQ.fetch_add(1, Ordering::SeqCst);
-    CHAIN.with(|c| *c.borrow_mut() = None);
-    hud_hide();
-    signal_tap_thread();
-    end_activity();
-    log::info!("finder-cut: 已停用");
 }
 
-/// 探针启动(MCE_FINDER_CUT_PROBE=1;开发取证,不进产品路径)。
-pub fn probe_start() {
+/// ⌘L 锁屏探针（MCE_LOCK_SCREEN_PROBE=1；只开锁屏功能）。
+pub fn lock_screen_probe_start() {
     PROBE.store(true, Ordering::SeqCst);
-    if !start() {
-        log::warn!("finder-cut 探针: tap 线程启动失败");
-        return;
+    if !key_hooks_sync(KeyHookConfig {
+        finder_cut: false,
+        lock_screen: true,
+        lock_excluded: Vec::new(),
+    }) {
+        log::warn!("lock-screen 探针: 运行时未就绪(未授权?)");
+    } else {
+        log::info!("lock-screen 探针已启动:逐键日志 + 锁屏触发");
     }
-    log::info!("finder-cut 探针线程已启动:逐键日志在访达前台生效 + 焦点 role + 键位翻译对照");
 }
 
 fn install_observer(mtm: MainThreadMarker) {
@@ -212,30 +256,38 @@ fn install_observer(mtm: MainThreadMarker) {
                 );
         }
         *slot.borrow_mut() = Some(obs);
-        log::info!("finder-cut: 前台应用切换观察者已注册");
+        log::info!("key-tap: 前台应用切换观察者已注册");
     });
 }
 
-fn note_frontmost() {
-    let (pid, is_finder) = match NSWorkspace::sharedWorkspace().frontmostApplication() {
+/// 读前台应用并写 FRONT_PID/FRONT_FINDER/FRONT_EXCLUDED(主线程；不 signal)。
+fn refresh_front_atoms() {
+    let (pid, bundle, is_finder) = match NSWorkspace::sharedWorkspace().frontmostApplication() {
         Some(app) => {
-            let is_finder = app
-                .bundleIdentifier()
-                .is_some_and(|b| b.to_string() == "com.apple.finder");
-            (app.processIdentifier(), is_finder)
+            let bundle = app.bundleIdentifier().map(|b| b.to_string());
+            let is_finder = bundle.as_deref() == Some("com.apple.finder");
+            (app.processIdentifier(), bundle, is_finder)
         }
-        None => (0, false),
+        None => (0, None, false),
     };
+    let excluded = bundle
+        .as_deref()
+        .is_some_and(|b| LOCK_EXCLUDED.with(|set| set.borrow().contains(b)));
     // 先写 pid 再写启用位(均 SeqCst):tap 线程不会看到 FRONT_FINDER=true 却配
-    // 非访达 pid;非访达时 pid 恒写 0。
+    // 非访达 pid;非访达时 pid 恒写 0(M0 实机修订)。
     let finder_pid = if is_finder { pid } else { 0 };
     FRONT_PID.store(finder_pid, Ordering::SeqCst);
     FRONT_FINDER.store(is_finder, Ordering::SeqCst);
+    FRONT_EXCLUDED.store(excluded, Ordering::SeqCst);
     if is_finder {
-        log::debug!("finder-cut: 前台访达 pid={pid}");
-        maybe_schedule_retry();
+        log::debug!("key-tap: 前台访达 pid={pid}");
     }
+}
+
+fn note_frontmost() {
+    refresh_front_atoms();
     refresh_keymap();
+    maybe_schedule_retry();
     signal_tap_thread();
 }
 
@@ -338,23 +390,30 @@ thread_local! {
 }
 
 fn apply_tap_state() {
-    let want = ENABLED.load(Ordering::SeqCst) && FRONT_FINDER.load(Ordering::SeqCst);
+    let cut_on = FINDER_CUT_ENABLED.load(Ordering::SeqCst);
+    let lock_on = LOCK_ENABLED.load(Ordering::SeqCst);
+    let any = cut_on || lock_on;
+    let want = (cut_on && FRONT_FINDER.load(Ordering::SeqCst))
+        || (lock_on && !FRONT_EXCLUDED.load(Ordering::SeqCst));
     TAP.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if want {
-            if let Some(tap) = slot.as_ref() {
-                tap.enable(true);
-                TAP_OK.store(true, Ordering::SeqCst);
-            } else {
+        if any {
+            if slot.is_none() {
                 match cg_events::KeyboardTap::create(tap_callback) {
                     Some(tap) => {
                         tap.attach_to_current_runloop();
                         *slot = Some(tap);
                         TAP_OK.store(true, Ordering::SeqCst);
-                        log::info!("finder-cut: 事件 tap 已创建(仅访达前台时启用)");
+                        log::info!("key-tap: 事件 tap 已创建");
                     }
-                    None => log::warn!("finder-cut: 事件 tap 创建失败(授权未生效?)"),
+                    None => log::warn!("key-tap: 事件 tap 创建失败(授权未生效?)"),
                 }
+            }
+            if let Some(tap) = slot.as_ref() {
+                tap.enable(want);
+            }
+            if !want {
+                HELD.with(|h| h.borrow_mut().clear());
             }
         } else if let Some(tap) = slot.as_ref() {
             tap.enable(false);
@@ -370,15 +429,11 @@ extern "C" fn tap_callback(
     _info: *mut c_void,
 ) -> *mut c_void {
     if cg_events::tap_disabled(type_) {
-        TAP.with(|slot| {
-            if let Some(tap) = slot.borrow().as_ref() {
-                tap.enable(true);
-            }
-        });
-        log::info!("finder-cut: tap 被系统禁用,已重开");
+        apply_tap_state();
+        log::info!("key-tap: tap 被系统禁用,已重算启用位");
         return event;
     }
-    if !ENABLED.load(Ordering::SeqCst) || !FRONT_FINDER.load(Ordering::SeqCst) {
+    if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) && !LOCK_ENABLED.load(Ordering::SeqCst) {
         return event;
     }
     if cg_events::event_is_ours(event) {
@@ -424,22 +479,40 @@ fn on_key_down(event: *mut c_void) -> *mut c_void {
         return std::ptr::null_mut();
     }
 
+    let cut_on = FINDER_CUT_ENABLED.load(Ordering::SeqCst) && FRONT_FINDER.load(Ordering::SeqCst);
+    let lock_on = LOCK_ENABLED.load(Ordering::SeqCst);
+    if !cut_on && !lock_on {
+        return event;
+    }
+
     let mods = mods_from_flags(cg_events::event_flags(event));
     // 便宜的先判:修饰位不匹配直接放行——在访达里打字时不做查表、
-    // 也不发 AX 查询(否则每个 x/v 键都会打一次 AX 往返)。
+    // 也不发 AX 查询。
     let kind = if mods.command_only() {
         let keymap = finder_cut::KeyMap {
             cut: KEY_CUT.load(Ordering::SeqCst),
             paste: KEY_PASTE.load(Ordering::SeqCst),
-            lock: finder_cut::KEY_L_ANSI,
+            lock: KEY_LOCK.load(Ordering::SeqCst),
         };
         let kind = finder_cut::classify_keycode(keymap, keycode);
-        if !matches!(kind, KeyKind::Cut | KeyKind::Paste) {
+        if kind == KeyKind::Other {
+            return event;
+        }
+        // ⌘L 锁屏:全局路径,不做 AX 焦点查询。
+        if lock_screen::lock_trigger(kind, mods, lock_on, FRONT_EXCLUDED.load(Ordering::SeqCst)) {
+            HELD.with(|h| {
+                h.borrow_mut().insert(keycode);
+            });
+            dispatch2::DispatchQueue::main().exec_async(lock_now);
+            log::info!("key-tap: ⌘L → 锁屏");
+            return std::ptr::null_mut();
+        }
+        if !cut_on || !matches!(kind, KeyKind::Cut | KeyKind::Paste) {
             return event;
         }
         kind
     } else if mods.bare() {
-        if keycode != finder_cut::KEY_ESCAPE {
+        if !cut_on || keycode != finder_cut::KEY_ESCAPE {
             return event;
         }
         KeyKind::Escape
@@ -517,7 +590,7 @@ fn begin_arming(seq: u64) {
     if ARM_SEQ.load(Ordering::SeqCst) != seq {
         return; // 期间又按了一次 ⌘X / 剪切已被消费:旧请求作废
     }
-    if !ENABLED.load(Ordering::SeqCst) || FRONT_PID.load(Ordering::SeqCst) <= 0 {
+    if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) || FRONT_PID.load(Ordering::SeqCst) <= 0 {
         PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
         CHAIN.with(|c| *c.borrow_mut() = None);
         return;
@@ -562,7 +635,7 @@ fn schedule_tick(seq: u64, delay_ms: u64) {
 }
 
 fn tick(seq: u64) {
-    if ARM_SEQ.load(Ordering::SeqCst) != seq {
+    if ARM_SEQ.load(Ordering::SeqCst) != seq || !FINDER_CUT_ENABLED.load(Ordering::SeqCst) {
         clear_chain_if_seq(seq);
         return;
     }
@@ -611,7 +684,7 @@ fn tick(seq: u64) {
 
 /// Esc 取消:代数相符才清空剪贴板(否则是别的复制,不得动)。
 fn cancel_if_current(expected: i64) {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) {
         log::info!("finder-cut: 已停用,排队中的 Esc 取消不动剪贴板");
         return;
     }
@@ -869,19 +942,25 @@ fn probe_log(type_: u32, event: *mut c_void) {
     let keymap = finder_cut::KeyMap {
         cut: KEY_CUT.load(Ordering::SeqCst),
         paste: KEY_PASTE.load(Ordering::SeqCst),
-        lock: finder_cut::KEY_L_ANSI,
+        lock: KEY_LOCK.load(Ordering::SeqCst),
     };
     let kind = finder_cut::classify_keycode(keymap, keycode);
     if kind == KeyKind::Other {
         return;
     }
     let started = std::time::Instant::now();
-    let focus = focus_kind();
+    // 锁屏与焦点无关：不触发 AX 查询。
+    let focus_dbg = if kind == KeyKind::Lock {
+        "-".to_owned()
+    } else {
+        format!("{:?}", focus_kind())
+    };
     log::info!(
-        "finder-cut 探针: keyDown code={keycode} flags={flags:#x} auto={} kind={kind:?} keymap=({},{}) focus={focus:?} pbgen={} ax={:?}",
+        "finder-cut 探针: keyDown code={keycode} flags={flags:#x} auto={} kind={kind:?} keymap=({},{},{}) focus={focus_dbg} pbgen={} ax={:?}",
         cg_events::event_autorepeat(event),
         keymap.cut,
         keymap.paste,
+        keymap.lock,
         pasteboard_generation(),
         started.elapsed()
     );
@@ -1040,11 +1119,13 @@ fn refresh_keymap() {
     });
     KEY_CUT.store(map.cut, Ordering::SeqCst);
     KEY_PASTE.store(map.paste, Ordering::SeqCst);
+    KEY_LOCK.store(map.lock, Ordering::SeqCst);
     if PROBE.load(Ordering::SeqCst) {
         log::info!(
-            "finder-cut 探针: keymap cut={} paste={}",
+            "finder-cut 探针: keymap cut={} paste={} lock={}",
             map.cut,
-            map.paste
+            map.paste,
+            map.lock
         );
     }
 }
@@ -1105,4 +1186,112 @@ fn translate_with_layout(layout: &LayoutData, keycode: u16, keyboard_type: u32) 
     }
     let s = String::from_utf16(&chars[..len]).ok()?;
     s.chars().next()
+}
+
+// —— 锁屏(私有 API 优先,回退合成 ⌃⌘Q) ——
+
+const DLOPEN_NOW: i32 = 2;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// 锁屏（主线程）：优先私有 `login.framework` 的 `SACLockScreenImmediate`，
+/// 不可用/返回非 0 时回退合成系统「锁定屏幕」快捷键 ⌃⌘Q。
+/// 环境变量 `MCE_LOCK_FORCE_SYNTH=1` 强制走回退（M0 验证用）。
+fn lock_now() {
+    let force_synth = std::env::var("MCE_LOCK_FORCE_SYNTH").as_deref() == Ok("1");
+    if !force_synth {
+        // SAFETY:dlopen/dlsym 为 libSystem 标准接口;路径与符号名为静态字面量。
+        match unsafe { sac_lock_screen_immediate() } {
+            Some(0) => {
+                log::info!("key-tap: 锁屏(SACLockScreenImmediate)");
+                return;
+            }
+            Some(status) => {
+                log::warn!("key-tap: SACLockScreenImmediate 返回 {status},回退合成 ⌃⌘Q");
+            }
+            None => {
+                log::info!("key-tap: SACLockScreenImmediate 不可用,回退合成 ⌃⌘Q");
+            }
+        }
+    }
+    cg_events::post_combo(
+        None,
+        cg_events::KEY_Q,
+        cg_events::FLAG_CMD | cg_events::FLAG_CTRL,
+    );
+    log::info!("key-tap: 锁屏(合成 ⌃⌘Q)");
+}
+
+/// 调 SACLockScreenImmediate；符号不可用返回 None，否则返回其 int 返回值。
+unsafe fn sac_lock_screen_immediate() -> Option<i32> {
+    use std::sync::OnceLock;
+    static FN: OnceLock<usize> = OnceLock::new();
+    let addr = *FN.get_or_init(|| unsafe {
+        // SAFETY:路径与符号名为含 NUL 的静态 C 字符串('static 生命周期);
+        // dlopen 句柄有意不 dlclose(进程生命周期内泄漏一次,可接受)。
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/login.framework/login".as_ptr(),
+            DLOPEN_NOW,
+        );
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY:handle 为上一行 dlopen 返回的有效句柄;符号名为含 NUL 的静态 C 字符串。
+        dlsym(handle, c"SACLockScreenImmediate".as_ptr()) as usize
+    });
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY:addr 来自 dlsym 且非 0;SACLockScreenImmediate 的 C 签名为无参返回 int,
+    // 与 `extern "C" fn() -> i32` 匹配。
+    let func: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+    Some(func())
+}
+
+// —— 应用选择器(锁屏排除名单用) ——
+
+/// 选一个 `.app` → (bundle ID, 显示名)；取消/非应用/无 bundle ID → None。
+#[allow(dead_code)] // Task 6 设置页排除应用卡片消费
+pub fn pick_application() -> Option<ExcludedApp> {
+    let mtm = MainThreadMarker::new()?;
+    NSApplication::sharedApplication(mtm).activate();
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setTreatsFilePackagesAsDirectories(false);
+    // SAFETY:UTTypeApplication 为 UniformTypeIdentifiers 框架的进程生命周期静态量,只读借用。
+    let app_type = unsafe { UTTypeApplication };
+    panel.setAllowedContentTypes(&NSArray::from_slice(&[app_type]));
+    let response = panel.runModal();
+    if response != NSModalResponseOK {
+        log::info!("应用选择器:未确认(response={response})");
+        return None;
+    }
+    let Some(url) = panel.URL() else {
+        log::warn!("应用选择器:已确认但未返回 URL");
+        return None;
+    };
+    let Some(bundle) = NSBundle::bundleWithURL(&url) else {
+        log::warn!("应用选择器:所选对象不是应用 bundle,忽略");
+        return None;
+    };
+    let Some(bundle_id) = bundle.bundleIdentifier() else {
+        log::warn!("应用选择器:所选对象无 bundle ID,忽略");
+        return None;
+    };
+    let bundle_id = bundle_id.to_string();
+    let raw_name = url
+        .lastPathComponent()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| bundle_id.clone());
+    let name = raw_name
+        .strip_suffix(".app")
+        .unwrap_or(&raw_name)
+        .to_owned();
+    log::info!("应用选择器:选中 {name} ({bundle_id})");
+    Some(ExcludedApp { bundle_id, name })
 }

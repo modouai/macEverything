@@ -24,7 +24,7 @@ pub mod dialog_navigator;
 /// 访达 ⌘X 剪切的跨平台纯逻辑（单测与 UI 接线层共用）。
 pub mod finder_cut;
 #[cfg(target_os = "macos")]
-pub mod finder_cut_mac;
+pub mod key_tap_mac;
 /// ⌘L 锁屏的跨平台纯逻辑（单测与运行时共用）。
 pub mod lock_screen;
 #[cfg(target_os = "macos")]
@@ -781,33 +781,66 @@ pub fn panel_assist_trusted() -> bool {
     }
 }
 
-/// 启动访达 ⌘X 剪切运行时(主线程;幂等)。true = tap 线程已起(是否已建 tap
-/// 取决于授权与前台,失败按日志重试);false = 线程创建/初始化失败(或非主线程)。
-pub fn finder_cut_start() -> bool {
+/// 键盘钩子运行时配置（⌘X 剪切 + ⌘L 锁屏共用；主线程写入）。
+#[derive(Debug, Clone, Default)]
+pub struct KeyHookConfig {
+    pub finder_cut: bool,
+    pub lock_screen: bool,
+    pub lock_excluded: Vec<String>,
+}
+
+/// 同步全部键盘钩子配置（主线程；幂等）。返回 false = tap 线程未就绪。
+pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
     #[cfg(target_os = "macos")]
     {
-        finder_cut_mac::start()
+        key_tap_mac::key_hooks_sync(cfg)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = cfg;
         false
     }
 }
 
-/// 停用访达 ⌘X 剪切运行时(主线程;幂等)。
-pub fn finder_cut_stop() {
-    #[cfg(target_os = "macos")]
-    {
-        finder_cut_mac::stop();
-    }
-}
-
-/// 探针启动(MCE_FINDER_CUT_PROBE=1;开发取证,不进产品路径)。
+/// 访达 ⌘X 剪切 M0 探针（MCE_FINDER_CUT_PROBE=1）。
 pub fn finder_cut_probe_start() {
     #[cfg(target_os = "macos")]
     {
-        finder_cut_mac::probe_start();
+        key_tap_mac::finder_cut_probe_start();
     }
+}
+
+/// ⌘L 锁屏 M0 探针（MCE_LOCK_SCREEN_PROBE=1）。
+pub fn lock_screen_probe_start() {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::lock_screen_probe_start();
+    }
+}
+
+/// 应用选择器（仅 `.app`；主线程；取消/失败 = None）。非 macOS = None。
+#[allow(dead_code)] // Task 6 设置页排除应用卡片消费
+pub fn pick_application() -> Option<crate::settings::ExcludedApp> {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::pick_application()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// 过渡包装（ui/mod.rs 调用点仍在用；Task 7 统一为 `key_hooks_sync` 后删除）。
+pub fn finder_cut_start() -> bool {
+    key_hooks_sync(KeyHookConfig {
+        finder_cut: true,
+        lock_screen: false,
+        lock_excluded: Vec::new(),
+    })
+}
+pub fn finder_cut_stop() {
+    let _ = key_hooks_sync(KeyHookConfig::default());
 }
 
 /// 启动保存面板检测器(产品路径;主线程调用)。

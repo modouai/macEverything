@@ -75,7 +75,6 @@ pub const KEY_C: u16 = 0x08;
 #[allow(dead_code)] // 后续任务接入
 pub const KEY_ESC: u16 = 0x35;
 /// kVK_ANSI_Q(合成系统「锁定屏幕」快捷键 ⌃⌘Q 用)。
-#[allow(dead_code)] // Task 5 锁屏回退路径消费
 pub const KEY_Q: u16 = 0x0C;
 /// 本进程合成事件标记(kCGEventSourceUserData);tap 回调据此放行自产事件。
 pub const MARKER: i64 = 0x4D43_4558; // "MCEX"
