@@ -812,12 +812,13 @@ fn claim_trust_watcher(slot: &AtomicBool) -> bool {
 /// 否则表现为「必须重启 App 才生效」(2026-11-06 实机反馈)。
 pub(crate) fn refresh_panel_assist_trust_shared(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let trusted = platform::panel_assist_trusted();
-    let (last_trusted, save, cut_save) = {
+    let (last_trusted, save, cut_save, lock_save) = {
         let s = lock_shared(shared);
         (
             s.panel_assist_trusted,
             s.settings.file.save_panel_assist,
             s.settings.file.finder_cut,
+            s.settings.file.lock_screen,
         )
     };
     if trusted == last_trusted {
@@ -835,10 +836,17 @@ pub(crate) fn refresh_panel_assist_trust_shared(shared: &Arc<Mutex<Shared>>, ctx
         let cut_enabled = cut_save && trusted;
         if s.finder_cut_enabled != cut_enabled {
             s.finder_cut_enabled = cut_enabled;
-            s.finder_cut_sync_pending = true;
+            s.key_hooks_sync_pending = true;
+        }
+        let lock_enabled = lock_save && trusted;
+        if s.lock_screen_enabled != lock_enabled {
+            s.lock_screen_enabled = lock_enabled;
+            s.key_hooks_sync_pending = true;
         }
     }
-    log::info!("辅助功能授权状态变化({last_trusted} → {trusted}),保存面板助手/⌘X 剪切接线已重算");
+    log::info!(
+        "辅助功能授权状态变化({last_trusted} → {trusted}),保存面板助手/⌘X 剪切/⌘L 锁屏接线已重算"
+    );
     // ROOT 全隐时逻辑帧可能被节流;显式唤醒以消费 pending。
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
@@ -951,8 +959,10 @@ pub struct Shared {
     pub panel_detector_start_pending: bool,
     /// ⌘X 剪切生效开关(设置开启 ∧ 已授权);运行期由 `logic` 启停。
     pub finder_cut_enabled: bool,
-    /// 运行期启停请求(开关/授权跃迁置位;`logic` 消费一次)。
-    pub finder_cut_sync_pending: bool,
+    /// ⌘L 锁屏生效开关（设置开启 ∧ 已授权）。
+    pub lock_screen_enabled: bool,
+    /// 键盘钩子运行期同步请求：任一开关/排除名单/授权变化置位；`logic` 消费一次。
+    pub key_hooks_sync_pending: bool,
 }
 
 impl App {
@@ -1000,8 +1010,18 @@ impl App {
             panel_assist_trusted,
         );
         let finder_cut_enabled = settings_file.finder_cut && panel_assist_trusted;
-        if (settings_file.save_panel_assist || settings_file.finder_cut) && !panel_assist_trusted {
-            log::info!("保存面板助手/⌘X 剪切待授权:设置页或托盘菜单可跳转系统设置");
+        let lock_screen_enabled = settings_file.lock_screen && panel_assist_trusted;
+        let lock_excluded: Vec<String> = settings_file
+            .lock_screen_excluded
+            .iter()
+            .map(|app| app.bundle_id.clone())
+            .collect();
+        if (settings_file.save_panel_assist
+            || settings_file.finder_cut
+            || settings_file.lock_screen)
+            && !panel_assist_trusted
+        {
+            log::info!("保存面板助手/⌘X 剪切/⌘L 锁屏待授权:设置页或托盘菜单可跳转系统设置");
             // 静默监视授权跃迁:用户在系统设置直接授权后无需重启 App。
             // (500ms 轮询,5 分钟上限;已有监视线程时 claim 去重。)
             spawn_panel_trust_watcher(&cc.egui_ctx);
@@ -1033,7 +1053,8 @@ impl App {
             active_panel_pid: None,
             panel_detector_start_pending: false,
             finder_cut_enabled,
-            finder_cut_sync_pending: false,
+            lock_screen_enabled,
+            key_hooks_sync_pending: false,
         }));
         if auto_update {
             spawn_update_check(&shared, &cc.egui_ctx);
@@ -1183,13 +1204,16 @@ impl App {
         } else {
             None
         };
-        // ⌘X 剪切:开关开且已授权 → 启动运行时(tap + 前台观察者)。
-        // 关闭/未授权时 `logic` 的 pending 分支会兜底停止。
-        if finder_cut_enabled {
-            if platform::finder_cut_start() {
-                log::info!("访达 ⌘X 剪切运行时已启动");
+        // 键盘钩子（⌘X 剪切 / ⌘L 锁屏）：任一开启且已授权时启动共享运行时。
+        if finder_cut_enabled || lock_screen_enabled {
+            if platform::key_hooks_sync(platform::KeyHookConfig {
+                finder_cut: finder_cut_enabled,
+                lock_screen: lock_screen_enabled,
+                lock_excluded,
+            }) {
+                log::info!("键盘钩子运行时已启动");
             } else {
-                log::warn!("访达 ⌘X 剪切运行期启动失败(授权未生效?)");
+                log::warn!("键盘钩子运行期启动失败(授权未生效?)");
             }
         }
         // 跳转结果通道一次创建、跨提交复用。
@@ -1998,21 +2022,31 @@ impl eframe::App for App {
             }
         }
 
-        // ⌘X 剪切:运行期开关/授权跃迁 → 启停运行时(幂等;stop 只禁 tap)。
-        let finder_cut_sync = {
+        // 键盘钩子（⌘X 剪切 / ⌘L 锁屏）：运行期开关、排除名单或授权跃迁 → 同步运行时。
+        let key_hooks_cfg = {
             let mut s = self.shared();
-            let pending = std::mem::take(&mut s.finder_cut_sync_pending);
-            (pending, s.finder_cut_enabled)
+            let pending = std::mem::take(&mut s.key_hooks_sync_pending);
+            pending.then(|| platform::KeyHookConfig {
+                finder_cut: s.finder_cut_enabled,
+                lock_screen: s.lock_screen_enabled,
+                lock_excluded: s
+                    .settings
+                    .file
+                    .lock_screen_excluded
+                    .iter()
+                    .map(|app| app.bundle_id.clone())
+                    .collect(),
+            })
         };
-        if finder_cut_sync.0 {
-            if finder_cut_sync.1 {
-                if platform::finder_cut_start() {
-                    log::info!("访达 ⌘X 剪切运行时已启动(运行期)");
-                } else {
-                    log::warn!("访达 ⌘X 剪切运行期启动失败(授权未生效?)");
-                }
-            } else {
-                platform::finder_cut_stop();
+        if let Some(cfg) = key_hooks_cfg {
+            log::info!(
+                "键盘钩子同步: finder_cut={} lock_screen={}(排除 {} 个应用)",
+                cfg.finder_cut,
+                cfg.lock_screen,
+                cfg.lock_excluded.len()
+            );
+            if !platform::key_hooks_sync(cfg) {
+                log::warn!("键盘钩子运行期同步失败(tap 线程未就绪)");
             }
         }
 

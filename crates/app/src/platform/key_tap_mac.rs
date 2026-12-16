@@ -1254,7 +1254,6 @@ unsafe fn sac_lock_screen_immediate() -> Option<i32> {
 // —— 应用选择器(锁屏排除名单用) ——
 
 /// 选一个 `.app` → (bundle ID, 显示名)；取消/非应用/无 bundle ID → None。
-#[allow(dead_code)] // Task 6 设置页排除应用卡片消费
 pub fn pick_application() -> Option<ExcludedApp> {
     let mtm = MainThreadMarker::new()?;
     NSApplication::sharedApplication(mtm).activate();

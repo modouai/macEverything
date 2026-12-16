@@ -420,6 +420,10 @@ pub struct SettingsState {
     pub(crate) finder_cut_error: Option<SettingsError>,
     /// 用户点开关开启 → 确认模态（应用内；不先落盘）。
     pub(crate) finder_cut_enable_prompt: bool,
+    /// ⌘L 锁屏开关/排除名单保存失败的内联错误。
+    pub(crate) lock_screen_error: Option<SettingsError>,
+    /// 用户点开关开启 → 确认模态（应用内；不先落盘）。
+    pub(crate) lock_screen_enable_prompt: bool,
     /// 语言切换后待 App 刷新的托盘文案标记。
     pub(crate) tray_relabel_pending: bool,
     /// 排除目录（daemon 响应为唯一真源；首次成功 list 响应前为引擎默认种子，
@@ -500,6 +504,8 @@ impl SettingsState {
             panel_assist_enable_prompt: false,
             finder_cut_error: None,
             finder_cut_enable_prompt: false,
+            lock_screen_error: None,
+            lock_screen_enable_prompt: false,
             tray_relabel_pending: false,
             excluded: engine::config::default_config().excluded,
             exclude_busy: false,
@@ -1014,6 +1020,25 @@ impl SettingsState {
         self.finder_cut_error = error;
     }
 
+    /// ⌘L 锁屏开关落地（纯状态）：保存失败也保留用户选择，仅显示内联错误。
+    pub(crate) fn set_lock_screen_result(&mut self, enabled: bool, error: Option<SettingsError>) {
+        self.file.lock_screen = enabled;
+        self.lock_screen_error = error;
+    }
+
+    /// 添加 ⌘L 锁屏排除应用（去重由纯逻辑负责）；返回是否发生变化。
+    pub(crate) fn add_lock_excluded(&mut self, app: crate::settings::ExcludedApp) -> bool {
+        crate::platform::lock_screen::add_excluded(&mut self.file.lock_screen_excluded, app)
+    }
+
+    /// 移除 ⌘L 锁屏排除应用；返回是否发生变化。
+    pub(crate) fn remove_lock_excluded(&mut self, bundle_id: &str) -> bool {
+        crate::platform::lock_screen::remove_excluded(
+            &mut self.file.lock_screen_excluded,
+            bundle_id,
+        )
+    }
+
     /// 关于分组一次性错误（打开下载页失败）。
     pub(crate) fn set_update_error(&mut self, error: Option<UpdateError>) {
         self.update_error = error;
@@ -1034,6 +1059,7 @@ impl SettingsState {
         self.language_error = None;
         self.panel_assist_error = None;
         self.finder_cut_error = None;
+        self.lock_screen_error = None;
         self.clear_update_error(UpdateError::SaveFailed);
     }
 
@@ -1102,11 +1128,9 @@ impl SettingsData {
             finder_cut: state.file.finder_cut,
             finder_cut_error: state.finder_cut_error.clone(),
             finder_cut_enable_prompt: state.finder_cut_enable_prompt,
-            // Task 7 接线:这里先只从落盘配置取持久的开关/排除名单,
-            // 错误与确认模态由设置状态在后续任务接管。
             lock_screen: state.file.lock_screen,
-            lock_screen_error: None,
-            lock_screen_enable_prompt: false,
+            lock_screen_error: state.lock_screen_error.clone(),
+            lock_screen_enable_prompt: state.lock_screen_enable_prompt,
             lock_excluded: state.file.lock_screen_excluded.clone(),
             update: update.phase().clone(),
             update_error: state.update_error,
@@ -1434,13 +1458,35 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
                 crate::ui::spawn_panel_trust_watcher(ctx);
             }
         }
-        SettingsAction::SetLockScreen(_)
-        | SettingsAction::OpenLockScreenAuth
-        | SettingsAction::DismissLockScreenEnable
-        | SettingsAction::ConfirmLockScreenEnable
-        | SettingsAction::AddLockExcludedApp
-        | SettingsAction::RemoveLockExcludedApp(_) => {
-            // Task 7 接线:⌘L 锁屏视图动作暂为占位,由设置状态处理接管。
+        SettingsAction::SetLockScreen(enabled) => {
+            let current = lock_shared(shared).settings.file.lock_screen;
+            if crate::platform::lock_screen::requires_confirm(current, enabled) {
+                lock_shared(shared).settings.lock_screen_enable_prompt = true;
+                ctx.request_repaint_of(viewport_id());
+            } else if !enabled {
+                apply_lock_screen(shared, ctx, false);
+            }
+        }
+        SettingsAction::DismissLockScreenEnable => {
+            lock_shared(shared).settings.lock_screen_enable_prompt = false;
+            ctx.request_repaint_of(viewport_id());
+        }
+        SettingsAction::ConfirmLockScreenEnable => {
+            lock_shared(shared).settings.lock_screen_enable_prompt = false;
+            apply_lock_screen(shared, ctx, true);
+        }
+        SettingsAction::OpenLockScreenAuth => {
+            lock_shared(shared).settings.lock_screen_enable_prompt = false;
+            log::info!("设置页:⌘L 锁屏点击授权,注册并打开设置");
+            platform::open_accessibility_settings();
+            let save = { lock_shared(shared).settings.file.lock_screen };
+            if save && !platform::panel_assist_trusted() {
+                crate::ui::spawn_panel_trust_watcher(ctx);
+            }
+        }
+        SettingsAction::AddLockExcludedApp => apply_lock_excluded_add(shared, ctx),
+        SettingsAction::RemoveLockExcludedApp(bundle_id) => {
+            apply_lock_excluded_remove(shared, ctx, &bundle_id);
         }
         SettingsAction::SetHidden(include) => {
             spawn_hidden_set(ctx, shared, include);
@@ -1939,7 +1985,7 @@ fn finder_cut_requires_confirm(current: bool, requested: bool) -> bool {
 }
 
 /// ⌘X 剪切开关:立即落共享态并写盘;失败仅内联留痕,不回退开关。
-/// 运行期启用经 `finder_cut_sync_pending` 交给 `logic` 启停运行时。
+/// 运行期启用经 `key_hooks_sync_pending` 交给 `logic` 同步键盘钩子运行时。
 fn apply_finder_cut(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: bool) {
     let trusted = crate::platform::panel_assist_trusted();
     let (mut file, data_dir) = {
@@ -1955,7 +2001,7 @@ fn apply_finder_cut(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: b
         let mut s = lock_shared(shared);
         let saved = error.is_none();
         s.finder_cut_enabled = enabled && trusted;
-        s.finder_cut_sync_pending = true;
+        s.key_hooks_sync_pending = true;
         s.settings.set_finder_cut_result(enabled, error);
         if saved {
             s.settings.clear_save_errors();
@@ -1965,6 +2011,80 @@ fn apply_finder_cut(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: b
     if enabled && !trusted {
         platform::open_accessibility_settings();
         crate::ui::spawn_panel_trust_watcher(ctx);
+    }
+    ctx.request_repaint_of(viewport_id());
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// ⌘L 锁屏开关：立即落共享态并写盘；失败仅内联留痕，不回退开关。
+fn apply_lock_screen(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: bool) {
+    let trusted = crate::platform::panel_assist_trusted();
+    let (mut file, data_dir) = {
+        let s = lock_shared(shared);
+        (s.settings.file.clone(), s.settings.data_dir.clone())
+    };
+    file.lock_screen = enabled;
+    let error = store::save(&data_dir, &file).err().map(|err| {
+        log::warn!("保存 ⌘L 锁屏 {enabled} 已应用,但设置保存失败: {err:#}");
+        SettingsError::SaveFailed
+    });
+    {
+        let mut s = lock_shared(shared);
+        let saved = error.is_none();
+        s.lock_screen_enabled = enabled && trusted;
+        s.key_hooks_sync_pending = true;
+        s.settings.set_lock_screen_result(enabled, error);
+        if saved {
+            s.settings.clear_save_errors();
+        }
+    }
+    log::info!("⌘L 锁屏 → {enabled}(已授权 {trusted})");
+    if enabled && !trusted {
+        platform::open_accessibility_settings();
+        crate::ui::spawn_panel_trust_watcher(ctx);
+    }
+    ctx.request_repaint_of(viewport_id());
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// 「＋ 添加应用…」：主线程弹应用选择器（锁外），去重后写盘并触发运行时同步。
+fn apply_lock_excluded_add(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let Some(app) = platform::pick_application() else {
+        return;
+    };
+    apply_lock_excluded_edit(shared, ctx, |state| state.add_lock_excluded(app));
+}
+
+fn apply_lock_excluded_remove(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, bundle_id: &str) {
+    apply_lock_excluded_edit(shared, ctx, |state| state.remove_lock_excluded(bundle_id));
+}
+
+/// 排除名单增删：锁内改快照并复制新列表，锁外写盘；无论磁盘成败都落地共享态并
+/// 触发运行时同步（列表即时生效），失败内联留痕。
+fn apply_lock_excluded_edit(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    mutate: impl FnOnce(&mut SettingsState) -> bool,
+) {
+    let (file, data_dir) = {
+        let mut s = lock_shared(shared);
+        if !mutate(&mut s.settings) {
+            return;
+        }
+        (s.settings.file.clone(), s.settings.data_dir.clone())
+    };
+    let error = store::save(&data_dir, &file).err().map(|err| {
+        log::warn!("保存 ⌘L 锁屏排除名单失败: {err:#}");
+        SettingsError::SaveFailed
+    });
+    {
+        let mut s = lock_shared(shared);
+        let saved = error.is_none();
+        s.settings.lock_screen_error = error;
+        if saved {
+            s.settings.clear_save_errors();
+        }
+        s.key_hooks_sync_pending = true;
     }
     ctx.request_repaint_of(viewport_id());
     ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -4026,5 +4146,36 @@ mod tests {
         assert_eq!(b.title_shown, Some(false));
         assert_eq!(b.fullsize_content_view, Some(true));
         assert_eq!(b.has_shadow, Some(true));
+    }
+
+    /// ⌘L 锁屏开关落地、排除名单增删（纯状态）与确认门。
+    /// 突变「remove_lock_excluded 不删除」→ 断言必红。
+    #[test]
+    fn lock_screen_state_and_excluded_list() {
+        let mut state = test_state();
+        assert!(!state.file.lock_screen);
+        state.set_lock_screen_result(true, Some(SettingsError::SaveFailed));
+        assert!(state.file.lock_screen);
+        assert_eq!(state.lock_screen_error, Some(SettingsError::SaveFailed));
+        state.set_lock_screen_result(true, None);
+        assert_eq!(state.lock_screen_error, None);
+
+        let app = crate::settings::ExcludedApp {
+            bundle_id: "com.apple.Safari".into(),
+            name: "Safari".into(),
+        };
+        assert!(state.add_lock_excluded(app.clone()));
+        assert!(!state.add_lock_excluded(app.clone()), "重复添加忽略");
+        assert_eq!(state.file.lock_screen_excluded.len(), 1);
+        assert!(state.remove_lock_excluded("com.apple.Safari"));
+        assert!(state.file.lock_screen_excluded.is_empty());
+        assert!(!state.remove_lock_excluded("com.apple.Safari"));
+    }
+
+    /// 确认门:仅「关→开」弹确认。
+    #[test]
+    fn lock_screen_requires_confirm_only_on_off_to_on() {
+        assert!(crate::platform::lock_screen::requires_confirm(false, true));
+        assert!(!crate::platform::lock_screen::requires_confirm(true, true));
     }
 }

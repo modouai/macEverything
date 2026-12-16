@@ -819,7 +819,6 @@ pub fn lock_screen_probe_start() {
 }
 
 /// 应用选择器（仅 `.app`；主线程；取消/失败 = None）。非 macOS = None。
-#[allow(dead_code)] // Task 6 设置页排除应用卡片消费
 pub fn pick_application() -> Option<crate::settings::ExcludedApp> {
     #[cfg(target_os = "macos")]
     {
@@ -829,18 +828,6 @@ pub fn pick_application() -> Option<crate::settings::ExcludedApp> {
     {
         None
     }
-}
-
-/// 过渡包装（ui/mod.rs 调用点仍在用；Task 7 统一为 `key_hooks_sync` 后删除）。
-pub fn finder_cut_start() -> bool {
-    key_hooks_sync(KeyHookConfig {
-        finder_cut: true,
-        lock_screen: false,
-        lock_excluded: Vec::new(),
-    })
-}
-pub fn finder_cut_stop() {
-    let _ = key_hooks_sync(KeyHookConfig::default());
 }
 
 /// 启动保存面板检测器(产品路径;主线程调用)。

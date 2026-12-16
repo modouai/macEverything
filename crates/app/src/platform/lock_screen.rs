@@ -3,18 +3,15 @@
 use super::finder_cut::{KeyKind, Mods};
 use crate::settings::ExcludedApp;
 
-// 以下纯逻辑项由后续任务（运行时接线）消费；本提交仅有单测调用，逐项 allow 放行 dead_code。
-#[allow(dead_code)]
+// 以下纯逻辑项由运行时与设置动作消费；单测同路径覆盖。
 pub fn lock_trigger(kind: KeyKind, mods: Mods, lock_enabled: bool, front_excluded: bool) -> bool {
     lock_enabled && !front_excluded && kind == KeyKind::Lock && mods.command_only()
 }
 
-#[allow(dead_code)]
 pub fn is_excluded(list: &[ExcludedApp], bundle_id: Option<&str>) -> bool {
     bundle_id.is_some_and(|id| list.iter().any(|app| app.bundle_id == id))
 }
 
-#[allow(dead_code)]
 pub fn add_excluded(list: &mut Vec<ExcludedApp>, app: ExcludedApp) -> bool {
     if app.bundle_id.trim().is_empty() || is_excluded(list, Some(&app.bundle_id)) {
         return false;
@@ -23,14 +20,12 @@ pub fn add_excluded(list: &mut Vec<ExcludedApp>, app: ExcludedApp) -> bool {
     true
 }
 
-#[allow(dead_code)]
 pub fn remove_excluded(list: &mut Vec<ExcludedApp>, bundle_id: &str) -> bool {
     let before = list.len();
     list.retain(|app| app.bundle_id != bundle_id);
     list.len() != before
 }
 
-#[allow(dead_code)]
 pub fn requires_confirm(current: bool, requested: bool) -> bool {
     requested && !current
 }
