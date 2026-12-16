@@ -82,6 +82,12 @@ pub(crate) struct SettingsData {
     pub(crate) panel_assist_error: Option<SettingsError>,
     /// 未授权时开启助手 → 设置窗内确认模态（实验提示 + 权限说明）。
     pub(crate) panel_assist_enable_prompt: bool,
+    /// 访达 ⌘X 剪切开关（实验功能，settings.toml；默认关闭）。
+    pub(crate) finder_cut: bool,
+    /// ⌘X 剪切开关保存失败的内联错误。
+    pub(crate) finder_cut_error: Option<SettingsError>,
+    /// 未授权时开启 ⌘X 剪切 → 设置窗内确认模态。
+    pub(crate) finder_cut_enable_prompt: bool,
     /// 当前更新阶段。
     pub(crate) update: crate::update::UpdatePhase,
     /// 关于分组内联错误。
@@ -177,6 +183,14 @@ pub(crate) enum SettingsAction {
     DismissPanelAssistEnable,
     /// 实验功能确认模态「启用」:落盘并启动授权/检测流程。
     ConfirmPanelAssistEnable,
+    /// 切换「访达 ⌘X 剪切」:关→开先弹确认模态(确认后才落盘)。
+    SetFinderCut(bool),
+    /// 「当前未授权，点击授权。」(⌘X 剪切行):注册并打开辅助功能设置页。
+    OpenFinderCutAuth,
+    /// ⌘X 剪切确认模态「取消」。
+    DismissFinderCutEnable,
+    /// ⌘X 剪切确认模态「启用」。
+    ConfirmFinderCutEnable,
     /// 切换「包含隐藏项」。
     SetHidden(bool),
     /// 切换「自动索引外接磁盘」主开关。
@@ -279,9 +293,46 @@ pub(crate) fn draw_body(ui: &mut egui::Ui, data: &SettingsData) -> BodyOutput {
     // 内同步 runModal 会重入 runloop,实机表现为整窗假死。必须画在滚动区之外，
     // 否则会随页面滚动。
     if data.panel_assist_enable_prompt {
-        draw_panel_assist_enable_modal(ui, &palette, &mut actions);
+        draw_enable_modal(ui, &palette, &panel_assist_modal_spec(), &mut actions);
+    }
+    if data.finder_cut_enable_prompt {
+        draw_enable_modal(ui, &palette, &finder_cut_modal_spec(), &mut actions);
     }
     BodyOutput { actions }
+}
+
+struct EnableModalSpec {
+    id: &'static str,
+    title: &'static str,
+    message: &'static str,
+    cancel: &'static str,
+    confirm: &'static str,
+    dismiss: SettingsAction,
+    confirm_action: SettingsAction,
+}
+
+fn panel_assist_modal_spec() -> EnableModalSpec {
+    EnableModalSpec {
+        id: "panel-assist-enable-prompt",
+        title: i18n::s().panel_assist_enable_title,
+        message: i18n::s().panel_assist_enable_message,
+        cancel: i18n::s().panel_assist_enable_cancel,
+        confirm: i18n::s().panel_assist_enable_confirm,
+        dismiss: SettingsAction::DismissPanelAssistEnable,
+        confirm_action: SettingsAction::ConfirmPanelAssistEnable,
+    }
+}
+
+fn finder_cut_modal_spec() -> EnableModalSpec {
+    EnableModalSpec {
+        id: "finder-cut-enable-prompt",
+        title: i18n::s().finder_cut_enable_title,
+        message: i18n::s().finder_cut_enable_message,
+        cancel: i18n::s().cancel,
+        confirm: i18n::s().panel_assist_enable_confirm,
+        dismiss: SettingsAction::DismissFinderCutEnable,
+        confirm_action: SettingsAction::ConfirmFinderCutEnable,
+    }
 }
 
 /// 实验功能开启确认模态(「取消」/「启用」)。首按钮「取消」,回车不误开启。
@@ -289,12 +340,12 @@ pub(crate) fn draw_body(ui: &mut egui::Ui, data: &SettingsData) -> BodyOutput {
 /// 视觉沿用设置页 token:卡片底 + 1px 窗描边 + 10 圆角,标题 15pt、正文 12pt
 /// 次要色、按钮 13pt(主按钮系统蓝)。不使用 egui 默认 heading/button 样式,
 /// 与设置页其余部分保持同一设计语言。
-fn draw_panel_assist_enable_modal(
+fn draw_enable_modal(
     ui: &egui::Ui,
     palette: &SettingsPalette,
+    spec: &EnableModalSpec,
     actions: &mut Vec<SettingsAction>,
 ) {
-    let strings = i18n::s();
     let mut dismiss = false;
     let mut enable = false;
     let frame = egui::Frame::popup(ui.style())
@@ -304,21 +355,21 @@ fn draw_panel_assist_enable_modal(
         .stroke(egui::Stroke::new(1.0, palette.window_stroke))
         .inner_margin(egui::Margin::same(20))
         .corner_radius(egui::CornerRadius::same(CARD_RADIUS));
-    let _ = egui::Modal::new(egui::Id::unique("panel-assist-enable-prompt"))
+    let _ = egui::Modal::new(egui::Id::unique(spec.id))
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(80))
         .show(ui.ctx(), |ui| {
             ui.set_max_width(380.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
-                egui::RichText::new(strings.panel_assist_enable_title)
+                egui::RichText::new(spec.title)
                     .font(ui_font::id(15.0))
                     .color(palette.text_primary),
             );
             ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(strings.panel_assist_enable_message)
+                    egui::RichText::new(spec.message)
                         .font(ui_font::id(12.0))
                         .color(palette.text_secondary),
                 )
@@ -327,7 +378,7 @@ fn draw_panel_assist_enable_modal(
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let enable_button = egui::Button::new(
-                    egui::RichText::new(strings.panel_assist_enable_confirm)
+                    egui::RichText::new(spec.confirm)
                         .font(ui_font::id(13.0))
                         .color(egui::Color32::WHITE),
                 )
@@ -340,7 +391,7 @@ fn draw_panel_assist_enable_modal(
                 }
                 ui.add_space(8.0);
                 let cancel_button = egui::Button::new(
-                    egui::RichText::new(strings.panel_assist_enable_cancel)
+                    egui::RichText::new(spec.cancel)
                         .font(ui_font::id(13.0))
                         .color(palette.control_text),
                 )
@@ -354,10 +405,10 @@ fn draw_panel_assist_enable_modal(
             });
         });
     if dismiss {
-        actions.push(SettingsAction::DismissPanelAssistEnable);
+        actions.push(spec.dismiss.clone());
     }
     if enable {
-        actions.push(SettingsAction::ConfirmPanelAssistEnable);
+        actions.push(spec.confirm_action.clone());
     }
 }
 
@@ -422,6 +473,8 @@ enum RowKind<'a> {
     AutoCheck,
     /// 保存面板目录助手行(开关 + 常驻说明;未授权时行尾带授权链接)。
     PanelAssist,
+    /// 访达 ⌘X 剪切行(开关 + 常驻说明;未授权时行尾带授权链接)。
+    FinderCut,
     /// 「包含隐藏项」开关行。
     IncludeHidden,
     /// 卷主开关行(自动索引外接磁盘)。
@@ -811,7 +864,7 @@ fn draw_cli_page(
     draw_card(ui, full_w, None, &rows, data, palette, actions);
 }
 
-/// 实验页：保存面板目录助手。
+/// 实验页：保存面板目录助手 + 访达 ⌘X 剪切。
 fn draw_experimental_page(
     ui: &mut egui::Ui,
     full_w: f32,
@@ -820,29 +873,27 @@ fn draw_experimental_page(
     extra_h: f32,
     actions: &mut Vec<SettingsAction>,
 ) {
-    draw_panel_assist_page(ui, full_w, data, palette, extra_h, actions);
-}
-
-/// 保存面板目录助手行（无页内顶层标题）；保存失败错误行 + 常驻说明。
-fn draw_panel_assist_page(
-    ui: &mut egui::Ui,
-    full_w: f32,
-    data: &SettingsData,
-    palette: &SettingsPalette,
-    extra_h: f32,
-    actions: &mut Vec<SettingsAction>,
-) {
     let panel_error = data.panel_assist_error.as_ref().map(SettingsError::text);
-    // 支持行：保存失败错误（可选）+ 常驻说明，各占一行。
-    let extra = extra_for(panel_error.is_some(), extra_h) + extra_h;
-    let rows = [GroupRow {
-        kind: RowKind::PanelAssist,
-        spec: RowSpec::new(ROW_H).with_extra(extra),
-        error: panel_error.as_deref(),
-        note: Some(i18n::s().row_panel_assist_desc),
-        note2: None,
-        hint: None,
-    }];
+    let cut_error = data.finder_cut_error.as_ref().map(SettingsError::text);
+    let rows = [
+        GroupRow {
+            kind: RowKind::PanelAssist,
+            spec: RowSpec::new(ROW_H)
+                .with_extra(extra_for(panel_error.is_some(), extra_h) + extra_h),
+            error: panel_error.as_deref(),
+            note: Some(i18n::s().row_panel_assist_desc),
+            note2: None,
+            hint: None,
+        },
+        GroupRow {
+            kind: RowKind::FinderCut,
+            spec: RowSpec::new(ROW_H).with_extra(extra_for(cut_error.is_some(), extra_h) + extra_h),
+            error: cut_error.as_deref(),
+            note: Some(i18n::s().row_finder_cut_desc),
+            note2: None,
+            hint: None,
+        },
+    ];
     draw_card(ui, full_w, None, &rows, data, palette, actions);
 }
 
@@ -913,6 +964,67 @@ fn draw_panel_assist_row(
         palette,
     ) {
         actions.push(SettingsAction::SetPanelAssist(!data.panel_assist));
+    }
+}
+
+/// ⌘X 剪切行：左标签 + 右簇「[授权链接] [开关]」。
+fn draw_finder_cut_row(
+    ui: &mut egui::Ui,
+    body: egui::Rect,
+    data: &SettingsData,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let switch_size = egui::vec2(SWITCH_SIZE.0, SWITCH_SIZE.1);
+    // 授权态两项功能共用(同一辅助功能权限),沿用目录助手的观测字段。
+    let trusted = data.panel_assist_trusted;
+    let auth_link = (data.finder_cut && !trusted).then_some(i18n::s().panel_assist_unauthorized);
+    let link_w = auth_link
+        .map(|label| text_width(ui, label, ADD_BUTTON_FONT))
+        .unwrap_or(0.0);
+    let mut cluster_w = switch_size.x;
+    if auth_link.is_some() {
+        cluster_w += LABEL_CONTROL_GAP + link_w;
+    }
+    let control = draw_row_label(
+        ui,
+        body,
+        i18n::s().row_finder_cut,
+        egui::vec2(cluster_w, switch_size.y),
+        palette,
+    );
+    let switch = egui::Rect::from_min_size(
+        egui::pos2(
+            control.right() - switch_size.x,
+            control.center().y - switch_size.y / 2.0,
+        ),
+        switch_size,
+    );
+    let link_rect = auth_link.map(|_| {
+        egui::Rect::from_min_size(
+            egui::pos2(
+                switch.left() - LABEL_CONTROL_GAP - link_w,
+                control.center().y - ADD_BUTTON_H / 2.0,
+            ),
+            egui::vec2(link_w, ADD_BUTTON_H),
+        )
+    });
+    if let (Some(label), Some(rect)) = (auth_link, link_rect) {
+        if draw_reset_text_button(
+            ui,
+            rect,
+            "settings-finder-cut-auth",
+            label,
+            palette.text_secondary,
+            palette.text_primary,
+            true,
+            palette,
+        ) {
+            actions.push(SettingsAction::OpenFinderCutAuth);
+        }
+    }
+    if draw_switch(ui, switch, data.finder_cut, "settings-finder-cut", palette) {
+        actions.push(SettingsAction::SetFinderCut(!data.finder_cut));
     }
 }
 
@@ -1633,6 +1745,7 @@ fn draw_row_body(
             draw_language_field(ui, control, data.language, palette, actions);
         }
         RowKind::PanelAssist => draw_panel_assist_row(ui, body, data, palette, actions),
+        RowKind::FinderCut => draw_finder_cut_row(ui, body, data, palette, actions),
         RowKind::PaletteKeys => {
             let control = draw_row_label(
                 ui,
@@ -2684,6 +2797,9 @@ mod tests {
             panel_assist_trusted: true,
             panel_assist_error: None,
             panel_assist_enable_prompt: false,
+            finder_cut: true,
+            finder_cut_error: None,
+            finder_cut_enable_prompt: false,
             update: crate::update::UpdatePhase::Idle,
             update_error: None,
             volumes: VolumesData::default(),
@@ -3140,15 +3256,63 @@ mod tests {
         assert!(!labels.contains(&i18n::s().row_font_size));
     }
 
+    /// 实验页两行:目录助手 + ⌘X 剪切;不得串入其它页。
+    /// 突变「第二行 kind 漏接」→ 第二条断言必红。
     #[test]
-    fn experimental_page_has_panel_assist_row_only() {
+    fn experimental_page_has_both_rows() {
         let mut data = layout_test_data();
         data.active_tab = SettingsTab::Experimental;
         let out = run_body(&data);
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();
         assert!(labels.contains(&i18n::s().row_panel_assist));
+        assert!(labels.contains(&i18n::s().row_finder_cut));
         assert!(!labels.contains(&i18n::s().row_excluded));
+    }
+
+    /// ⌘X 剪切行:未授权且开关开时行尾出现授权链接;关态不出现。
+    /// 突变「auth_link 条件反过来」→ 第二条断言必红。
+    #[test]
+    fn finder_cut_row_shows_auth_link_when_untrusted() {
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.finder_cut = true;
+        data.panel_assist = false; // 隔离:链接只能由 ⌘X 剪切行产生
+        data.panel_assist_trusted = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+
+        data.finder_cut = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(!labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+    }
+
+    /// ⌘X 剪切确认模态:渲染标题/取消/启用。
+    /// 突变把 finder_cut_enable_prompt 分支删掉 → 断言必红。
+    #[test]
+    fn finder_cut_enable_prompt_modal_renders() {
+        let data = SettingsData {
+            finder_cut_enable_prompt: true,
+            ..with_tab(layout_test_data(), SettingsTab::Experimental)
+        };
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let _ = run_frame(&ctx, &data, Vec::new());
+        let out = run_frame(&ctx, &data, Vec::new()).0;
+        let texts = all_texts(&out);
+        let strings = i18n::s();
+        find_text(&texts, strings.finder_cut_enable_title);
+        find_text(&texts, strings.panel_assist_enable_confirm);
+        find_text(&texts, strings.cancel);
     }
 
     /// 实验页保存失败错误行与常驻说明必须各占一行；突变让错误行不计 extra
@@ -3250,7 +3414,9 @@ mod tests {
                 ],
                 SettingsTab::Index => &[i18n::s().group_volumes, i18n::s().row_excluded],
                 SettingsTab::Advanced => &[i18n::s().row_cli_tool],
-                SettingsTab::Experimental => &[i18n::s().row_panel_assist],
+                SettingsTab::Experimental => {
+                    &[i18n::s().row_panel_assist, i18n::s().row_finder_cut]
+                }
                 SettingsTab::About => &[i18n::s().row_version, i18n::s().row_auto_check],
             };
             for label in expected {
@@ -4215,6 +4381,7 @@ mod tests {
         ctx.set_visuals(egui::Visuals::dark());
         let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
         data.panel_assist_trusted = false;
+        data.finder_cut = false; // 隔离:链接只能由目录助手行产生
         let (out, _) = run_frame(&ctx, &data, Vec::new());
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();
@@ -4259,6 +4426,7 @@ mod tests {
         let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
         data.panel_assist = false;
         data.panel_assist_trusted = false;
+        data.finder_cut = false; // 隔离:避免 ⌘X 剪切行产生同名链接
         let out = run_body(&data);
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();

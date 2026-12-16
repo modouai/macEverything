@@ -1086,6 +1086,9 @@ impl SettingsData {
             panel_assist_trusted: crate::platform::panel_assist_trusted(),
             panel_assist_error: state.panel_assist_error.clone(),
             panel_assist_enable_prompt: state.panel_assist_enable_prompt,
+            finder_cut: state.file.finder_cut,
+            finder_cut_error: None,
+            finder_cut_enable_prompt: false,
             update: update.phase().clone(),
             update_error: state.update_error,
             volumes: state.volumes.clone(),
@@ -1386,6 +1389,11 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
                 crate::ui::spawn_panel_trust_watcher(ctx);
             }
         }
+        // ⌘X 剪切:视图先接入,动作编排由 Task 10 接线。
+        SettingsAction::SetFinderCut(_)
+        | SettingsAction::OpenFinderCutAuth
+        | SettingsAction::DismissFinderCutEnable
+        | SettingsAction::ConfirmFinderCutEnable => {}
         SettingsAction::SetHidden(include) => {
             spawn_hidden_set(ctx, shared, include);
             ctx.request_repaint_of(viewport_id());
