@@ -416,6 +416,10 @@ pub struct SettingsState {
     pub(crate) panel_assist_error: Option<SettingsError>,
     /// 用户点开关开启 → 实验功能确认模态（应用内；不先落盘）。
     pub(crate) panel_assist_enable_prompt: bool,
+    /// ⌘X 剪切开关保存失败的内联错误。
+    pub(crate) finder_cut_error: Option<SettingsError>,
+    /// 用户点开关开启 → 确认模态（应用内；不先落盘）。
+    pub(crate) finder_cut_enable_prompt: bool,
     /// 语言切换后待 App 刷新的托盘文案标记。
     pub(crate) tray_relabel_pending: bool,
     /// 排除目录（daemon 响应为唯一真源；首次成功 list 响应前为引擎默认种子，
@@ -494,6 +498,8 @@ impl SettingsState {
             update_error: None,
             panel_assist_error: None,
             panel_assist_enable_prompt: false,
+            finder_cut_error: None,
+            finder_cut_enable_prompt: false,
             tray_relabel_pending: false,
             excluded: engine::config::default_config().excluded,
             exclude_busy: false,
@@ -1002,6 +1008,12 @@ impl SettingsState {
         self.panel_assist_error = error;
     }
 
+    /// ⌘X 剪切开关落地（纯状态）：保存失败也保留用户选择，仅显示内联错误。
+    pub(crate) fn set_finder_cut_result(&mut self, enabled: bool, error: Option<SettingsError>) {
+        self.file.finder_cut = enabled;
+        self.finder_cut_error = error;
+    }
+
     /// 关于分组一次性错误（打开下载页失败）。
     pub(crate) fn set_update_error(&mut self, error: Option<UpdateError>) {
         self.update_error = error;
@@ -1021,6 +1033,7 @@ impl SettingsState {
         self.font_error = None;
         self.language_error = None;
         self.panel_assist_error = None;
+        self.finder_cut_error = None;
         self.clear_update_error(UpdateError::SaveFailed);
     }
 
@@ -1087,8 +1100,8 @@ impl SettingsData {
             panel_assist_error: state.panel_assist_error.clone(),
             panel_assist_enable_prompt: state.panel_assist_enable_prompt,
             finder_cut: state.file.finder_cut,
-            finder_cut_error: None,
-            finder_cut_enable_prompt: false,
+            finder_cut_error: state.finder_cut_error.clone(),
+            finder_cut_enable_prompt: state.finder_cut_enable_prompt,
             update: update.phase().clone(),
             update_error: state.update_error,
             volumes: state.volumes.clone(),
@@ -1389,11 +1402,32 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
                 crate::ui::spawn_panel_trust_watcher(ctx);
             }
         }
-        // ⌘X 剪切:视图先接入,动作编排由 Task 10 接线。
-        SettingsAction::SetFinderCut(_)
-        | SettingsAction::OpenFinderCutAuth
-        | SettingsAction::DismissFinderCutEnable
-        | SettingsAction::ConfirmFinderCutEnable => {}
+        SettingsAction::SetFinderCut(enabled) => {
+            let current = lock_shared(shared).settings.file.finder_cut;
+            if finder_cut_requires_confirm(current, enabled) {
+                lock_shared(shared).settings.finder_cut_enable_prompt = true;
+                ctx.request_repaint_of(viewport_id());
+            } else if !enabled {
+                apply_finder_cut(shared, ctx, false);
+            }
+        }
+        SettingsAction::DismissFinderCutEnable => {
+            lock_shared(shared).settings.finder_cut_enable_prompt = false;
+            ctx.request_repaint_of(viewport_id());
+        }
+        SettingsAction::ConfirmFinderCutEnable => {
+            lock_shared(shared).settings.finder_cut_enable_prompt = false;
+            apply_finder_cut(shared, ctx, true);
+        }
+        SettingsAction::OpenFinderCutAuth => {
+            lock_shared(shared).settings.finder_cut_enable_prompt = false;
+            log::info!("设置页:⌘X 剪切点击授权,注册并打开设置");
+            platform::open_accessibility_settings();
+            let save = { lock_shared(shared).settings.file.finder_cut };
+            if save && !platform::panel_assist_trusted() {
+                crate::ui::spawn_panel_trust_watcher(ctx);
+            }
+        }
         SettingsAction::SetHidden(include) => {
             spawn_hidden_set(ctx, shared, include);
             ctx.request_repaint_of(viewport_id());
@@ -1883,6 +1917,43 @@ fn apply_open_star_page() {
 /// 开关点击是否需要先弹实验确认:仅「关→开」。已开启再点开不弹;关闭不弹。
 fn panel_assist_requires_confirm(current: bool, requested: bool) -> bool {
     requested && !current
+}
+
+/// ⌘X 剪切开关是否需要先弹确认:仅「关→开」。
+fn finder_cut_requires_confirm(current: bool, requested: bool) -> bool {
+    requested && !current
+}
+
+/// ⌘X 剪切开关:立即落共享态并写盘;失败仅内联留痕,不回退开关。
+/// 运行期启用经 `finder_cut_sync_pending` 交给 `logic` 启停运行时。
+fn apply_finder_cut(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: bool) {
+    let trusted = crate::platform::panel_assist_trusted();
+    let (mut file, data_dir) = {
+        let s = lock_shared(shared);
+        (s.settings.file.clone(), s.settings.data_dir.clone())
+    };
+    file.finder_cut = enabled;
+    let error = store::save(&data_dir, &file).err().map(|err| {
+        log::warn!("保存访达 ⌘X 剪切 {enabled} 已应用,但设置保存失败: {err:#}");
+        SettingsError::SaveFailed
+    });
+    {
+        let mut s = lock_shared(shared);
+        let saved = error.is_none();
+        s.finder_cut_enabled = enabled && trusted;
+        s.finder_cut_sync_pending = true;
+        s.settings.set_finder_cut_result(enabled, error);
+        if saved {
+            s.settings.clear_save_errors();
+        }
+    }
+    log::info!("访达 ⌘X 剪切 → {enabled}(已授权 {trusted})");
+    if enabled && !trusted {
+        platform::open_accessibility_settings();
+        crate::ui::spawn_panel_trust_watcher(ctx);
+    }
+    ctx.request_repaint_of(viewport_id());
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
 fn apply_panel_assist(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, enabled: bool) {
@@ -3637,6 +3708,29 @@ mod tests {
         state.set_panel_assist_result(true, None);
         assert!(state.file.save_panel_assist);
         assert_eq!(state.panel_assist_error, None, "保存成功须清错误");
+    }
+
+    /// ⌘X 剪切开关落地（纯状态）：保存失败也保留用户选择，仅显示内联错误。
+    /// 突变「不清 finder_cut_error」→ 第二条断言必红。
+    #[test]
+    fn finder_cut_result_updates_file_and_error() {
+        let mut state = test_state();
+        assert!(!state.file.finder_cut);
+        state.set_finder_cut_result(true, Some(SettingsError::SaveFailed));
+        assert!(state.file.finder_cut);
+        assert_eq!(state.finder_cut_error, Some(SettingsError::SaveFailed));
+        state.set_finder_cut_result(true, None);
+        assert_eq!(state.finder_cut_error, None, "保存成功须清错误");
+    }
+
+    /// 确认门:仅「关→开」弹确认;开→开、任何关闭不弹。
+    /// 突变「去掉 !current」→ 第三条断言必红。
+    #[test]
+    fn finder_cut_confirm_only_on_off_to_on() {
+        assert!(finder_cut_requires_confirm(false, true));
+        assert!(!finder_cut_requires_confirm(false, false));
+        assert!(!finder_cut_requires_confirm(true, true));
+        assert!(!finder_cut_requires_confirm(true, false));
     }
 
     /// 纯编排：解析语言 + 写入快照 + 保存；不触碰全局语言。
