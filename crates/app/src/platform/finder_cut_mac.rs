@@ -1,5 +1,5 @@
 //! 访达 ⌘X 剪切运行时(macOS):会话级事件 tap 线程、AX 焦点查询、键位翻译、
-//! 前台观察者;Task 6 接入剪贴板轮询与 X/V/Esc 完整决策,HUD 见 Task 8。
+//! 前台观察者、剪贴板轮询与 X/V/Esc 决策、HUD。
 //!
 //! 线程模型:
 //! - tap 线程(常驻 runloop):拥有事件 tap。回调内只做原子读、键位/修饰键比对、
@@ -20,9 +20,16 @@ use std::time::Duration;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSPasteboard, NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
+use objc2_app_kit::{
+    NSBackingStoreType, NSColor, NSEvent, NSFloatingWindowLevel, NSImage, NSImageView,
+    NSPasteboard, NSScreen, NSTextField, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidActivateApplicationNotification,
+};
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSNotification, NSObject, NSProcessInfo, NSString, NSURL,
+    NSActivityOptions, NSArray, NSNotification, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize,
+    NSString, NSURL,
 };
 
 use super::ax_ffi::{self, attr};
@@ -83,6 +90,10 @@ thread_local! {
     static SOURCE: RefCell<Option<ax_ffi::AXRef>> = const { RefCell::new(None) };
     /// 主线程 arming 轮询链(一次剪切一条;seq 代际防止旧链回写)。
     static CHAIN: RefCell<Option<TickChain>> = const { RefCell::new(None) };
+    /// HUD 窗口(主线程;淡出结束后释放)。
+    static HUD: RefCell<Option<Hud>> = const { RefCell::new(None) };
+    /// HUD 代际(显示中再次剪切时作废旧淡出链)。
+    static HUD_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct TickChain {
@@ -165,6 +176,7 @@ pub fn stop() {
     PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
     ARM_SEQ.fetch_add(1, Ordering::SeqCst);
     CHAIN.with(|c| *c.borrow_mut() = None);
+    hud_hide();
     signal_tap_thread();
     end_activity();
     log::info!("finder-cut: 已停用");
@@ -584,7 +596,10 @@ fn tick(seq: u64) {
         (event, keep_watching)
     });
     match event {
-        Some(TickEvent::Armed { count }) => log::info!("finder-cut: 已剪切 {count} 项"),
+        Some(TickEvent::Armed { count }) => {
+            log::info!("finder-cut: 已剪切 {count} 项");
+            hud_show_cut(count);
+        }
         Some(TickEvent::Expired) => log::debug!("finder-cut: 未选中文件,剪切未生效"),
         None => {}
     }
@@ -606,6 +621,215 @@ fn cancel_if_current(expected: i64) {
     }
     pb.clearContents();
     log::info!("finder-cut: 剪切已取消,剪贴板已清空");
+    hud_show_cancelled();
+}
+
+// —— 主线程:HUD(原生无边框毛玻璃面板,淡入淡出) ——
+
+struct Hud {
+    window: Retained<NSWindow>,
+    label: Retained<NSTextField>,
+    icon: Option<Retained<NSImageView>>,
+}
+
+fn hud_show_cut(count: usize) {
+    hud_show(crate::i18n::format::cut_hud(count));
+}
+
+fn hud_show_cancelled() {
+    hud_show(crate::i18n::s().hud_cut_cancelled.to_owned());
+}
+
+/// 显示/更新 HUD 并按 `hud_schedule` 淡入淡出;不 makeKey、不激活 App。
+fn hud_show(text: String) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let seq = HUD_SEQ.with(|s| {
+        s.set(s.get() + 1);
+        s.get()
+    });
+    let was_visible = HUD.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let hud = slot.get_or_insert_with(|| build_hud(mtm));
+        let was_visible = hud.window.isVisible() && hud.window.alphaValue() > 0.0;
+        hud.label.setStringValue(&NSString::from_str(&text));
+        hud.label.sizeToFit();
+        let padding = NSSize::new(22.0, 14.0);
+        let icon_size = 16.0;
+        let icon_gap = 8.0;
+        let label_frame = hud.label.frame();
+        let label_size = label_frame.size;
+        let icon_extra = if hud.icon.is_some() {
+            icon_size + icon_gap
+        } else {
+            0.0
+        };
+        let inner_height = label_size
+            .height
+            .max(if hud.icon.is_some() { icon_size } else { 0.0 });
+        let size = NSSize::new(
+            label_size.width + icon_extra + padding.width * 2.0,
+            inner_height + padding.height * 2.0,
+        );
+        hud.window.setContentSize(size);
+        if let Some(content) = hud.window.contentView() {
+            content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), size));
+        }
+        if let Some(icon) = hud.icon.as_ref() {
+            icon.setFrame(NSRect::new(
+                NSPoint::new(
+                    padding.width,
+                    padding.height + (inner_height - icon_size) / 2.0,
+                ),
+                NSSize::new(icon_size, icon_size),
+            ));
+        }
+        hud.label.setFrameOrigin(NSPoint::new(
+            padding.width + icon_extra,
+            padding.height + (inner_height - label_size.height) / 2.0,
+        ));
+        let (x, y) = finder_cut::hud_origin(screen_visible_frame(mtm), (size.width, size.height));
+        hud.window.setFrameOrigin(NSPoint::new(x, y));
+        hud.window
+            .setAlphaValue(if was_visible { 1.0 } else { 0.0 });
+        hud.window.orderFrontRegardless();
+        was_visible
+    });
+    let schedule = finder_cut::hud_schedule();
+    let len = schedule.len();
+    for (index, (delay_ms, alpha)) in schedule.into_iter().enumerate() {
+        // 首步 (0, 0.0) 是同步初值:已在上面按可见性设置,不再异步写入。
+        if index == 0 {
+            continue;
+        }
+        // 已在显示中再次弹 HUD:跳过淡入,保持常亮后直接进入停留与淡出。
+        if was_visible && delay_ms < finder_cut::HUD_FADE_IN_MS {
+            continue;
+        }
+        let terminal = finder_cut::hud_is_terminal_step(index, len);
+        let Ok(when) = dispatch2::DispatchTime::try_from(Duration::from_millis(delay_ms)) else {
+            continue;
+        };
+        let _ = dispatch2::DispatchQueue::main().after(when, move || {
+            if HUD_SEQ.with(|s| s.get()) != seq {
+                return;
+            }
+            HUD.with(|slot| {
+                let slot = slot.borrow();
+                if let Some(hud) = slot.as_ref() {
+                    if terminal {
+                        hud.window.setAlphaValue(0.0);
+                        hud.window.orderOut(None);
+                    } else {
+                        hud.window.setAlphaValue(alpha as f64);
+                    }
+                }
+            });
+            if terminal {
+                HUD.with(|slot| *slot.borrow_mut() = None);
+            }
+        });
+    }
+}
+
+/// 立即隐藏并释放(关闭开关时用)。
+fn hud_hide() {
+    HUD_SEQ.with(|s| s.set(s.get() + 1));
+    HUD.with(|slot| {
+        if let Some(hud) = slot.borrow_mut().take() {
+            hud.window.orderOut(None);
+        }
+    });
+}
+
+fn build_hud(mtm: MainThreadMarker) -> Hud {
+    let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    label.sizeToFit();
+    // 用无边框 NSWindow 而非 NSPanel:早前实验里 NSPanel 构造会破坏毛玻璃材质
+    // (vibrancy 不生效)。代价是该窗口在独立全屏 Space 里可能不显示(已加
+    // FullScreenAuxiliary 尽量随附);这是已知限制。
+    // SAFETY:主线程;标准构造,返回对象由 Retained 保活。
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 46.0)),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setHasShadow(true);
+    window.setIgnoresMouseEvents(true);
+    window.setLevel(NSFloatingWindowLevel);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Transient
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    let vib = NSVisualEffectView::new(mtm);
+    vib.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    vib.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    vib.setState(NSVisualEffectState::Active);
+    vib.setWantsLayer(true);
+    if let Some(layer) = vib.layer() {
+        layer.setCornerRadius(10.0);
+        layer.setMasksToBounds(true);
+    }
+    let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("scissors"),
+        None,
+    )
+    .map(|image| NSImageView::imageViewWithImage(&image, mtm));
+    if let Some(icon) = icon.as_ref() {
+        icon.setFrame(NSRect::new(
+            NSPoint::new(22.0, 14.0),
+            NSSize::new(16.0, 16.0),
+        ));
+    }
+    let vib_view: &NSView = &vib;
+    if let Some(icon) = icon.as_ref() {
+        vib_view.addSubview(icon);
+    }
+    vib_view.addSubview(&label);
+    window.setContentView(Some(vib_view));
+    Hud {
+        window,
+        label,
+        icon,
+    }
+}
+
+/// 鼠标所在屏的 visibleFrame(AppKit 全局坐标);查不到退化主屏/首屏。
+fn screen_visible_frame(mtm: MainThreadMarker) -> (f64, f64, f64, f64) {
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let mut chosen: Option<NSRect> = None;
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        if mouse.x >= frame.origin.x
+            && mouse.x < frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y < frame.origin.y + frame.size.height
+        {
+            chosen = Some(screen.visibleFrame());
+            break;
+        }
+    }
+    let visible = chosen
+        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.visibleFrame()))
+        .unwrap_or(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(1920.0, 1080.0),
+        ));
+    (
+        visible.origin.x,
+        visible.origin.y,
+        visible.size.width,
+        visible.size.height,
+    )
 }
 
 /// 剪贴板里的文件 URL 数(主线程 arming 轮询用)。

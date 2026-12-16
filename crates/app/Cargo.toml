@@ -74,6 +74,10 @@ objc2-app-kit = { version = "0.3", features = [
     # 的 cfg 门控要求 NSButton + NSControl + NSResponder + NSView 四 feature
     # 同时在场(后两者已列);runModal/NSAlertSecondButtonReturn 还需 NSApplication。
     "NSAlert",
+    # 访达 ⌘X 剪切 HUD:原生文本标签(NSTextField::labelWithString)。
+    "NSTextField",
+    # 访达 ⌘X 剪切 HUD:SF Symbols 剪刀图标(NSImageView::imageViewWithImage)。
+    "NSImageView",
     "NSButton",
     "NSControl",
     # v2.3 拷贝文件:NSPasteboard.writeObjects(NSURL 数组)。

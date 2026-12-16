@@ -196,6 +196,12 @@ pub fn decide_tap(
     }
 }
 
+/// `hud_schedule` 中仅最后一步是终止步(orderOut + 释放 HUD);首步 (0, 0.0)
+/// 是同步初值,不是终止步。
+pub fn hud_is_terminal_step(index: usize, len: usize) -> bool {
+    len > 0 && index + 1 == len
+}
+
 #[allow(dead_code)]
 pub fn hud_schedule() -> Vec<(u64, f32)> {
     let mut out = Vec::with_capacity(17);
@@ -632,6 +638,18 @@ mod tests {
             plan[7..].windows(2).all(|w| w[1].1 <= w[0].1),
             "淡出阶段 alpha 不增"
         );
+    }
+
+    /// 仅最后一步是终止步;首步 (0, 0.0) 不得被当成终止步。
+    /// 突变「index == 0」或「多步终止」→ 必红。
+    #[test]
+    fn hud_terminal_only_last_step() {
+        let plan = hud_schedule();
+        let len = plan.len();
+        let terminals: Vec<usize> = (0..len).filter(|&i| hud_is_terminal_step(i, len)).collect();
+        assert_eq!(terminals, vec![len - 1]);
+        assert!(!hud_is_terminal_step(0, len));
+        assert!(!hud_is_terminal_step(0, 0));
     }
 
     /// HUD 定位:可见区水平居中、顶边距顶 110;越界钳回可见区。
