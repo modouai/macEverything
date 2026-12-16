@@ -98,7 +98,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.5 键位与重复键
 
-- 候选按键到达时用 `UCKeyTranslate`（键动作取 `cmdKey`）把键码翻译成「按住 ⌘ 时输入的字符」，与 `"x"` / `"v"` 比较；布局读不到时回落 ANSI 键码（X = 0x07，V = 0x09）。Esc 恒为 0x35。
+> 2026-12-16 实机修订（见 `2026-12-13-finder-cut-probe-findings.md`）：macOS 27 的 `TISGetInputSourceProperty` 内部断言主队列，非主线程调用 SIGTRAP。改为**主线程预解析键码表**：用 `UCKeyTranslate`（键动作取 `cmdKey`）遍历 0..128 键码，找出 `'x'`/`'v'` 对应的虚拟键码写入原子 `KEY_CUT`/`KEY_PASTE`（布局不可用时回落 ANSI X=0x07/V=0x09；由 `LMGetKbdType` 提供键盘类型），在启动、前台切换与 `kTISNotifySelectedKeyboardInputSourceChanged` 通知时刷新；tap 回调只读原子做键码比较，不调 TIS/UCKeyTranslate。Esc 恒为 0x35。
+
 - 理由：重排布局（Dvorak/Colemak）下 X 不在 0x07；非拉丁布局（俄文、阿拉伯文）下字符不是 x，但 Finder 的快捷键按布局的 Command 层映射——`UCKeyTranslate` 的 cmdKey 动作同时覆盖这两种情形（ahmadawais/cut 已发布的做法）。CutX 的「读物理键」只覆盖非拉丁布局。
 - 修饰位只认设备无关位；⌘X / ⌘V 要求恰好只有 ⌘，Esc 要求无修饰键；Caps Lock、fn、小键盘位忽略。带 ⇧/⌥/⌃ 的组合一律放行。
 - 只处理首次按下（`kCGKeyboardEventAutorepeat == 0`）。被处理键的自动重复与 keyUp 一并吞掉（held 集合），以免按住 ⌘V 在移动后再粘一份拷贝、按住 ⌘X 反复合成 ⌘C；同一键码出现新的首次按下时重置 held（处理漏掉的 keyUp）。
