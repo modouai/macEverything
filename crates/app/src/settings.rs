@@ -41,6 +41,13 @@ impl FontSize {
     }
 }
 
+/// ⌘L 锁屏的排除应用（按 bundle ID 精确匹配；name 仅用于展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedApp {
+    pub bundle_id: String,
+    pub name: String,
+}
+
 /// `settings.toml` 的完整内容（未知键忽略，缺字段取默认——前向兼容）。
 ///
 /// 两个快捷键 `None` = 沿用内置默认（⌥Space 降级链 / ⌥⇧F），不写死到文件，
@@ -67,6 +74,12 @@ pub struct SettingsFile {
     /// 未授权时运行时不启动（design §3.8）。无旧用户，缺字段按关闭处理。
     #[serde(default)]
     pub finder_cut: bool,
+    /// ⌘L 锁屏（实验功能，默认关闭）。
+    #[serde(default)]
+    pub lock_screen: bool,
+    /// ⌘L 锁屏的排除应用名单（默认空；这些应用里不接管 ⌘L）。
+    #[serde(default)]
+    pub lock_screen_excluded: Vec<ExcludedApp>,
 }
 
 /// serde 缺字段默认值：自动检查更新默认开启。
@@ -84,6 +97,8 @@ impl Default for SettingsFile {
             check_updates: true,
             save_panel_assist: false,
             finder_cut: false,
+            lock_screen: false,
+            lock_screen_excluded: Vec::new(),
         }
     }
 }
@@ -166,6 +181,8 @@ mod tests {
             check_updates: true,
             save_panel_assist: false,
             finder_cut: false,
+            lock_screen: false,
+            lock_screen_excluded: Vec::new(),
         };
         save(dir.path(), &custom).unwrap();
         assert_eq!(load(dir.path()), custom);
@@ -207,6 +224,8 @@ mod tests {
             check_updates: true,
             save_panel_assist: false,
             finder_cut: false,
+            lock_screen: false,
+            lock_screen_excluded: Vec::new(),
         };
         let text = toml::to_string(&f).unwrap();
         assert!(text.contains("palette_hotkey = \"alt+Space\""), "{text}");
@@ -367,5 +386,38 @@ mod tests {
         let loaded = load(dir.path());
         assert!(loaded.finder_cut, "显式 true 保持");
         assert_eq!(loaded, f, "显式 true 完整往返");
+    }
+
+    /// ⌘L 锁屏：默认关闭、排除名单默认空；缺字段按默认；显式值完整往返。
+    /// 突变「Default 改成 lock_screen: true」→ 第一条断言必红。
+    #[test]
+    fn lock_screen_defaults_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!SettingsFile::default().lock_screen, "Default 必须为 false");
+        assert!(SettingsFile::default().lock_screen_excluded.is_empty());
+        assert!(!load(dir.path()).lock_screen, "无文件 = 默认关闭");
+
+        std::fs::write(path(dir.path()), "font_size = \"large\"\n").unwrap();
+        let loaded = load(dir.path());
+        assert!(!loaded.lock_screen, "缺字段必须默认关闭");
+        assert!(loaded.lock_screen_excluded.is_empty(), "缺字段默认空名单");
+
+        let custom = SettingsFile {
+            lock_screen: true,
+            lock_screen_excluded: vec![
+                ExcludedApp {
+                    bundle_id: "com.apple.Safari".into(),
+                    name: "Safari".into(),
+                },
+                ExcludedApp {
+                    bundle_id: "com.google.Chrome".into(),
+                    name: "Google Chrome".into(),
+                },
+            ],
+            ..SettingsFile::default()
+        };
+        save(dir.path(), &custom).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(loaded, custom, "显式 true + 排除名单完整往返");
     }
 }
