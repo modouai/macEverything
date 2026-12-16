@@ -431,6 +431,7 @@ fn on_key_down(event: *mut c_void) -> *mut c_void {
         let keymap = finder_cut::KeyMap {
             cut: KEY_CUT.load(Ordering::SeqCst),
             paste: KEY_PASTE.load(Ordering::SeqCst),
+            lock: finder_cut::KEY_L_ANSI,
         };
         let kind = finder_cut::classify_keycode(keymap, keycode);
         if !matches!(kind, KeyKind::Cut | KeyKind::Paste) {
@@ -868,6 +869,7 @@ fn probe_log(type_: u32, event: *mut c_void) {
     let keymap = finder_cut::KeyMap {
         cut: KEY_CUT.load(Ordering::SeqCst),
         paste: KEY_PASTE.load(Ordering::SeqCst),
+        lock: finder_cut::KEY_L_ANSI,
     };
     let kind = finder_cut::classify_keycode(keymap, keycode);
     if kind == KeyKind::Other {

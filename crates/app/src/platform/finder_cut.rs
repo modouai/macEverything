@@ -16,6 +16,8 @@ pub const KEY_C_ANSI: u16 = 0x08;
 #[allow(dead_code)]
 pub const KEY_V_ANSI: u16 = 0x09;
 #[allow(dead_code)]
+pub const KEY_L_ANSI: u16 = 0x25; // kVK_ANSI_L
+#[allow(dead_code)]
 pub const KEY_ESCAPE: u16 = 0x35;
 #[allow(dead_code)]
 pub const HUD_FADE_IN_MS: u64 = 150;
@@ -34,6 +36,7 @@ pub enum KeyKind {
     Cut,
     Paste,
     Escape,
+    Lock,
     Other,
 }
 
@@ -43,6 +46,7 @@ pub enum KeyKind {
 pub struct KeyMap {
     pub cut: u16,
     pub paste: u16,
+    pub lock: u16,
 }
 
 #[allow(dead_code)]
@@ -51,19 +55,34 @@ impl Default for KeyMap {
         Self {
             cut: KEY_X_ANSI,
             paste: KEY_V_ANSI,
+            lock: KEY_L_ANSI,
         }
     }
 }
 
-/// 从「键码 → 按住 ⌘ 时输入的字符」翻译器解析键码表：命中 x/v 的键码；
-/// 翻译器恒 None（布局不可用）时回落 ANSI 键码。
+/// 从「键码 → 按住 ⌘ 时输入的字符」翻译器解析键码表：命中 x/v/l 的键码各取首个；
+/// 翻译器 None（布局不可用或个别键位无翻译）不参与判定，保留 ANSI 默认值。
 #[allow(dead_code)]
 pub fn keymap_from_translator<F: FnMut(u16) -> Option<char>>(mut translate: F) -> KeyMap {
     let mut map = KeyMap::default();
+    let (mut found_cut, mut found_paste, mut found_lock) = (false, false, false);
     for code in 0u16..128 {
-        match classify_key(translate(code), code) {
-            KeyKind::Cut => map.cut = code,
-            KeyKind::Paste => map.paste = code,
+        let Some(ch) = translate(code) else {
+            continue;
+        };
+        match classify_key(Some(ch), code) {
+            KeyKind::Cut if !found_cut => {
+                map.cut = code;
+                found_cut = true;
+            }
+            KeyKind::Paste if !found_paste => {
+                map.paste = code;
+                found_paste = true;
+            }
+            KeyKind::Lock if !found_lock => {
+                map.lock = code;
+                found_lock = true;
+            }
             _ => {}
         }
     }
@@ -79,6 +98,8 @@ pub fn classify_keycode(keymap: KeyMap, keycode: u16) -> KeyKind {
         KeyKind::Cut
     } else if keycode == keymap.paste {
         KeyKind::Paste
+    } else if keycode == keymap.lock {
+        KeyKind::Lock
     } else {
         KeyKind::Other
     }
@@ -153,10 +174,12 @@ pub fn classify_key(translated: Option<char>, keycode: u16) -> KeyKind {
     match translated {
         Some('x') => KeyKind::Cut,
         Some('v') => KeyKind::Paste,
+        Some('l') => KeyKind::Lock,
         Some(_) => KeyKind::Other,
         None => match keycode {
             KEY_X_ANSI => KeyKind::Cut,
             KEY_V_ANSI => KeyKind::Paste,
+            KEY_L_ANSI => KeyKind::Lock,
             _ => KeyKind::Other,
         },
     }
@@ -359,42 +382,87 @@ mod tests {
         assert_eq!(classify_key(None, KEY_ESCAPE), KeyKind::Escape);
     }
 
-    /// 主线程键码表解析：布局翻译命中 x/v；翻译器恒 None 回落 ANSI。
-    /// 突变「忽略翻译结果(恒默认)」→ Dvorak 断言必红。
+    /// ⌘L 识别：布局翻译 'l' 优先，读不到布局回落 ANSI L(0x25)；其它键不受影响。
+    /// 突变「去掉 Some('l') 分支」→ 第一条必红。
+    #[test]
+    fn classify_key_recognizes_lock() {
+        assert_eq!(classify_key(Some('l'), KEY_L_ANSI), KeyKind::Lock);
+        assert_eq!(
+            classify_key(Some('l'), KEY_X_ANSI),
+            KeyKind::Lock,
+            "布局优先于物理键码"
+        );
+        assert_eq!(classify_key(None, KEY_L_ANSI), KeyKind::Lock);
+        assert_eq!(classify_key(None, KEY_X_ANSI), KeyKind::Cut);
+        assert_eq!(classify_key(Some('q'), KEY_L_ANSI), KeyKind::Other);
+        assert_eq!(
+            classify_key(Some('l'), KEY_ESCAPE),
+            KeyKind::Escape,
+            "Esc 优先"
+        );
+    }
+
+    /// 主线程键码表解析：布局翻译命中 x/v/l；翻译器 None(全缺或个别)保留 ANSI 默认。
+    /// 突变「忽略翻译结果(恒默认)」→ Dvorak 断言必红;「None 按 ANSI 回落」→ partial 必红。
     #[test]
     fn keymap_from_translator_layout_and_fallback() {
-        // Dvorak 式:物理 7 打 q、11 打 x、9 打 v。
+        // Dvorak 式:物理 7 打 q、11 打 x、9 打 v、13 打 l;其余键无翻译。
         let dvorak = keymap_from_translator(|code| match code {
             7 => Some('q'),
             11 => Some('x'),
             9 => Some('v'),
+            13 => Some('l'),
             _ => None,
         });
-        assert_eq!(dvorak, KeyMap { cut: 11, paste: 9 });
+        assert_eq!(
+            dvorak,
+            KeyMap {
+                cut: 11,
+                paste: 9,
+                lock: 13
+            }
+        );
+        // 部分翻译:只有 13 有翻译;None 不得按 ANSI 回落覆盖(否则 0x25 会盖掉 lock=13)。
+        let partial = keymap_from_translator(|code| (code == 13).then_some('l'));
+        assert_eq!(
+            partial,
+            KeyMap {
+                cut: KEY_X_ANSI,
+                paste: KEY_V_ANSI,
+                lock: 13
+            }
+        );
         // 布局能力不可用:回落 ANSI 默认。
         assert_eq!(keymap_from_translator(|_| None), KeyMap::default());
         assert_eq!(
             KeyMap::default(),
             KeyMap {
                 cut: KEY_X_ANSI,
-                paste: KEY_V_ANSI
+                paste: KEY_V_ANSI,
+                lock: KEY_L_ANSI
             }
         );
     }
 
-    /// 键码表分类:Esc 恒 Escape(优先于 cut/paste),命中表项归 Cut/Paste,其余 Other。
+    /// 键码表分类:Esc 恒 Escape(优先于 cut/paste/lock),命中表项归类,其余 Other。
     /// 突变「Esc 判断放最后」→ 首条必红。
     #[test]
     fn classify_keycode_table() {
-        let map = KeyMap { cut: 11, paste: 12 };
+        let map = KeyMap {
+            cut: 11,
+            paste: 12,
+            lock: 13,
+        };
         assert_eq!(classify_keycode(map, KEY_ESCAPE), KeyKind::Escape);
         assert_eq!(classify_keycode(map, 11), KeyKind::Cut);
         assert_eq!(classify_keycode(map, 12), KeyKind::Paste);
+        assert_eq!(classify_keycode(map, 13), KeyKind::Lock);
         assert_eq!(classify_keycode(map, 7), KeyKind::Other);
         assert_eq!(classify_keycode(map, KEY_C_ANSI), KeyKind::Other);
         let esc_cut = KeyMap {
             cut: KEY_ESCAPE,
             paste: KEY_V_ANSI,
+            lock: KEY_L_ANSI,
         };
         assert_eq!(classify_keycode(esc_cut, KEY_ESCAPE), KeyKind::Escape);
     }

@@ -25,6 +25,8 @@ pub mod dialog_navigator;
 pub mod finder_cut;
 #[cfg(target_os = "macos")]
 pub mod finder_cut_mac;
+/// ⌘L 锁屏的跨平台纯逻辑（单测与运行时共用）。
+pub mod lock_screen;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(target_os = "macos")]
