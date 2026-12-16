@@ -114,7 +114,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.7 HUD
 
-- 原生 NSPanel：不可成为 key（`canBecomeKeyWindow = false`）、忽略鼠标事件、不激活 App；HUD 显示期间按键全部照常进 Finder。
+- 原生 borderless NSWindow（2026-12-16 修订：设计原写 NSPanel；项目实测 NSPanel 构造会丢失 vibrancy 材质，故沿用普通 NSWindow + HUDWindow 材质）：不可成为 key、忽略鼠标事件、不激活 App；HUD 显示期间按键全部照常进 Finder。collectionBehavior `CanJoinAllSpaces | FullScreenAuxiliary | Transient`；普通 NSWindow 无法进入他人全屏 Space，全屏访达下 HUD 可能不显示（已知限制）。
 - 文案：
   - 剪切 `已剪切 {n} 个项目 · esc 取消`
   - 取消 `已取消剪切`
