@@ -1540,8 +1540,14 @@ impl App {
                     platform::open_accessibility_settings();
                     // 用户可能授权后直接回到别的 app:起一次性轮询线程唤醒
                     // 全隐的本进程,否则授权后功能要等下次主动交互才生效。
-                    let save = self.shared().settings.file.save_panel_assist;
-                    if save && !platform::panel_assist_trusted() {
+                    let (save_panel, save_cut) = {
+                        let s = self.shared();
+                        (
+                            s.settings.file.save_panel_assist,
+                            s.settings.file.finder_cut,
+                        )
+                    };
+                    if (save_panel || save_cut) && !platform::panel_assist_trusted() {
                         spawn_panel_trust_watcher(ctx);
                     }
                 }
