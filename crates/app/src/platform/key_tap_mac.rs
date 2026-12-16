@@ -386,15 +386,36 @@ extern "C" fn on_signal(_info: *mut c_void) {
 
 thread_local! {
     static TAP: RefCell<Option<cg_events::KeyboardTap>> = const { RefCell::new(None) };
+    /// tap 当前实际启用态(tap 线程独占;仅经 `sync_tap_enable` 变更)。
+    static TAP_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
 }
 
-fn apply_tap_state() {
+/// 启用态迁移:`None` = 状态已一致,不调用 `CGEventTapEnable`(避免对已禁用 tap
+/// 重复 disable 再次触发 tapDisabledBy* 形成回环);`Some(v)` = 以 v 调用。
+fn enable_transition(current: bool, want: bool) -> Option<bool> {
+    (current != want).then_some(want)
+}
+
+/// 按目标启用态调整 tap;仅在与本地记录不一致时调用系统 enable。
+fn sync_tap_enable(tap: &cg_events::KeyboardTap, want: bool) {
+    let current = TAP_ENABLED.with(|e| e.get());
+    if let Some(target) = enable_transition(current, want) {
+        tap.enable(target);
+        TAP_ENABLED.with(|e| e.set(target));
+    }
+}
+
+fn tap_want() -> bool {
     let cut_on = FINDER_CUT_ENABLED.load(Ordering::SeqCst);
     let lock_on = LOCK_ENABLED.load(Ordering::SeqCst);
-    let any = cut_on || lock_on;
-    let want = (cut_on && FRONT_FINDER.load(Ordering::SeqCst))
-        || (lock_on && !FRONT_EXCLUDED.load(Ordering::SeqCst));
+    (cut_on && FRONT_FINDER.load(Ordering::SeqCst))
+        || (lock_on && !FRONT_EXCLUDED.load(Ordering::SeqCst))
+}
+
+fn apply_tap_state() {
+    let any = any_enabled();
+    let want = tap_want();
     TAP.with(|slot| {
         let mut slot = slot.borrow_mut();
         if any {
@@ -402,6 +423,9 @@ fn apply_tap_state() {
                 match cg_events::KeyboardTap::create(tap_callback) {
                     Some(tap) => {
                         tap.attach_to_current_runloop();
+                        // attach_to_current_runloop 内部 enable(true):同步本地态,
+                        // 随后由 sync_tap_enable 按 want 调整(可能立即 disable)。
+                        TAP_ENABLED.with(|e| e.set(true));
                         *slot = Some(tap);
                         TAP_OK.store(true, Ordering::SeqCst);
                         log::info!("key-tap: 事件 tap 已创建");
@@ -410,13 +434,16 @@ fn apply_tap_state() {
                 }
             }
             if let Some(tap) = slot.as_ref() {
-                tap.enable(want);
+                sync_tap_enable(tap, want);
             }
             if !want {
                 HELD.with(|h| h.borrow_mut().clear());
             }
         } else if let Some(tap) = slot.as_ref() {
-            tap.enable(false);
+            sync_tap_enable(tap, false);
+            HELD.with(|h| h.borrow_mut().clear());
+        } else {
+            TAP_ENABLED.with(|e| e.set(false));
             HELD.with(|h| h.borrow_mut().clear());
         }
     });
@@ -429,8 +456,16 @@ extern "C" fn tap_callback(
     _info: *mut c_void,
 ) -> *mut c_void {
     if cg_events::tap_disabled(type_) {
+        // 系统已禁用 tap(超时/用户输入均有 tapDisabledBy*):先对齐本地态再重算。
+        // want=false 时 sync_tap_enable 不会再次 disable,避免回环事件风暴。
+        TAP_ENABLED.with(|e| e.set(false));
+        let want = tap_want();
         apply_tap_state();
-        log::info!("key-tap: tap 被系统禁用,已重算启用位");
+        if want {
+            log::info!("key-tap: tap 被系统禁用,已重开");
+        } else {
+            log::info!("key-tap: tap 被系统禁用,保持停用");
+        }
         return event;
     }
     if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) && !LOCK_ENABLED.load(Ordering::SeqCst) {
@@ -1293,4 +1328,19 @@ pub fn pick_application() -> Option<ExcludedApp> {
         .to_owned();
     log::info!("应用选择器:选中 {name} ({bundle_id})");
     Some(ExcludedApp { bundle_id, name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 启用态迁移只在目标与当前不同时调用 enable;相同必须 None(避免重复 disable
+    /// 触发 tapDisabledBy* 回环)。突变「!= 改 ==」或「恒 Some(want)」→ 必红。
+    #[test]
+    fn enable_transition_skips_redundant_calls() {
+        assert_eq!(enable_transition(false, true), Some(true));
+        assert_eq!(enable_transition(true, false), Some(false));
+        assert_eq!(enable_transition(false, false), None);
+        assert_eq!(enable_transition(true, true), None);
+    }
 }
