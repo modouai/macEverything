@@ -24,7 +24,7 @@ macro_rules! catalog {
         }
 
         /// 测试清单（key, 中文, English）；仅供单测，生产不读。
-        #[allow(dead_code)]
+        #[cfg(test)]
         pub fn all_entries() -> &'static [(&'static str, &'static str, &'static str)] {
             &[ $( (stringify!($field), $zh, $en), )* ]
         }
@@ -100,6 +100,26 @@ catalog! {
     panel_assist_enable_cancel: "取消" / "Cancel",
     panel_assist_enable_confirm: "启用" / "Enable",
     tray_panel_assist_auth: "保存面板助手待授权…" / "Save-Panel Assist Needs Permission…",
+    // 访达 ⌘X 剪切（设置行 + 确认模态 + 托盘待授权 + HUD 取消文案）
+    row_finder_cut: "⌘X 剪切" / "⌘X Cut",
+    row_finder_cut_desc: "在访达中用 ⌘X 剪切文件，⌘V 时移动而不是拷贝。"
+        / "Cut files in Finder with ⌘X; ⌘V then moves instead of copies.",
+    finder_cut_enable_title: "开启访达 ⌘X 剪切？" / "Enable ⌘X Cut in Finder?",
+    finder_cut_enable_message: "开启后，在访达里按 ⌘X 剪切文件，之后按 ⌘V 时移动而不是拷贝；文本框里的 ⌘X 仍是剪切文字。需要「设备控制和数据访问」权限，可在系统设置 → 隐私与安全性 → 设备控制和数据访问中随时关闭。"
+        / "Once enabled, ⌘X in Finder cuts files and ⌘V moves instead of copies. ⌘X in a text field still cuts text. Requires \"Device Control and Data Access\" permission; you can turn it off in System Settings → Privacy & Security → Device Control and Data Access.",
+    hud_cut_cancelled: "已取消剪切" / "Cut cancelled",
+    tray_finder_cut_auth: "访达剪切待授权…" / "Finder Cut Needs Permission…",
+    // ⌘L 锁屏（设置行 + 确认模态 + 排除应用 + 托盘待授权）
+    row_lock_screen: "⌘L 锁屏" / "⌘L Lock Screen",
+    row_lock_screen_desc: "全局：按 ⌘L 立即锁定屏幕。排除名单里的应用保留原生 ⌘L。"
+        / "System-wide: press ⌘L to lock the screen immediately. Apps in the exclusion list keep their native ⌘L.",
+    lock_screen_enable_title: "开启 ⌘L 锁屏？" / "Enable ⌘L Lock Screen?",
+    lock_screen_enable_message: "开启后，在任意应用里按 ⌘L 都会锁定屏幕并拦截该按键；浏览器、访达等原生 ⌘L 也会被替换，如需保留请把它们加入排除名单。需要「设备控制和数据访问」权限，可在系统设置 → 隐私与安全性 → 设备控制和数据访问中随时关闭。"
+        / "Once enabled, ⌘L locks the screen in any app and is intercepted (native ⌘L in browsers and Finder is replaced too; add them to the exclusion list to keep it). Requires \"Device Control and Data Access\" permission; you can turn it off in System Settings → Privacy & Security → Device Control and Data Access.",
+    lock_exclude_group: "排除应用" / "Excluded Apps",
+    lock_exclude_add: "＋ 添加应用…" / "Add App…",
+    lock_exclude_empty: "未排除任何应用" / "No excluded apps",
+    tray_lock_screen_auth: "⌘L 锁屏待授权…" / "Lock Screen Needs Permission…",
     // 保存面板目录助手浮层
     overlay_hint: "输入目录名…" / "Type a directory name…",
     overlay_input_hint: "输入文字搜索，选择目录回车后自动跳转" / "Type to search; select a folder and press Return to jump",

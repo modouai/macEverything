@@ -59,6 +59,24 @@ pub fn items(n: u32) -> String {
     }
 }
 
+/// ⌘X 剪切 HUD：“已剪切 3 个项目 · esc 取消” / “Cut 3 · esc to cancel”。
+/// 英文不用 items 复数（避免 “Cut 1 items” 一类语法）；数字本身已足够。
+pub fn cut_hud(n: usize) -> String {
+    match lang() {
+        Lang::ZhHans => format!("已剪切 {n} 个项目 · esc 取消"),
+        Lang::En => format!("Cut {n} · esc to cancel"),
+    }
+}
+
+/// 托盘待授权项通用计数（≥2 项）：“2 项功能待授权…” / “2 features need permission…”。
+pub fn tray_auth_pending(n: usize) -> String {
+    match lang() {
+        Lang::ZhHans => format!("{n} 项功能待授权…"),
+        Lang::En if n == 1 => "1 feature needs permission…".to_owned(),
+        Lang::En => format!("{n} features need permission…"),
+    }
+}
+
 /// "共 N 项" / "Total: N item(s)"。
 pub fn total_items(n: u32) -> String {
     match lang() {
@@ -240,6 +258,31 @@ mod tests {
                 "2026-12-20 · 17.5 MiB"
             );
             assert_eq!(release_meta("", 1024), "0.0 MiB");
+        });
+    }
+
+    #[test]
+    fn cut_hud_formats_in_both_languages() {
+        with_lang(Lang::ZhHans, || {
+            assert_eq!(cut_hud(3), "已剪切 3 个项目 · esc 取消");
+            assert_eq!(cut_hud(1), "已剪切 1 个项目 · esc 取消");
+        });
+        with_lang(Lang::En, || {
+            assert_eq!(cut_hud(3), "Cut 3 · esc to cancel");
+            assert_eq!(cut_hud(1), "Cut 1 · esc to cancel");
+        });
+    }
+
+    #[test]
+    fn tray_auth_pending_formats_in_both_languages() {
+        with_lang(Lang::ZhHans, || {
+            assert_eq!(tray_auth_pending(2), "2 项功能待授权…");
+            assert_eq!(tray_auth_pending(3), "3 项功能待授权…");
+        });
+        with_lang(Lang::En, || {
+            assert_eq!(tray_auth_pending(1), "1 feature needs permission…");
+            assert_eq!(tray_auth_pending(2), "2 features need permission…");
+            assert_eq!(tray_auth_pending(3), "3 features need permission…");
         });
     }
 }

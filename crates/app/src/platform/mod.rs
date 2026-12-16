@@ -21,6 +21,12 @@ pub mod ax_ffi;
 pub mod cg_events;
 #[cfg(target_os = "macos")]
 pub mod dialog_navigator;
+/// 访达 ⌘X 剪切的跨平台纯逻辑（单测与 UI 接线层共用）。
+pub mod finder_cut;
+#[cfg(target_os = "macos")]
+pub mod key_tap_mac;
+/// ⌘L 锁屏的跨平台纯逻辑（单测与运行时共用）。
+pub mod lock_screen;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(target_os = "macos")]
@@ -807,6 +813,60 @@ pub fn panel_assist_trusted() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// 键盘钩子运行时配置（⌘X 剪切 + ⌘L 锁屏共用；主线程写入）。
+#[derive(Debug, Clone, Default)]
+pub struct KeyHookConfig {
+    pub finder_cut: bool,
+    pub lock_screen: bool,
+    pub lock_excluded: Vec<String>,
+}
+
+/// 同步全部键盘钩子配置（主线程；幂等）。返回 false = tap 线程未就绪。
+pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::key_hooks_sync(cfg)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cfg;
+        false
+    }
+}
+
+/// 访达 ⌘X 剪切 M0 探针（MCE_FINDER_CUT_PROBE=1）。
+pub fn finder_cut_probe_start() {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::finder_cut_probe_start();
+    }
+}
+
+/// ⌘L 锁屏 M0 探针（MCE_LOCK_SCREEN_PROBE=1）。
+pub fn lock_screen_probe_start() {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::lock_screen_probe_start();
+    }
+}
+
+/// 应用选择器（仅 `.app`；主线程；取消/失败 = None）。非 macOS = None。
+///
+/// 须在主线程、且不在 winit 事件处理回调内调用：在 egui 绘制回调里直接
+/// `NSOpenPanel::runModal()` 实测触发 winit 0.30.13 事件重入 panic
+/// （event_handler.rs:135）。设置页调用点因此经主队列 `exec_async` 延后到当前
+/// 事件回调返回之后。
+pub fn pick_application() -> Option<crate::settings::ExcludedApp> {
+    #[cfg(target_os = "macos")]
+    {
+        key_tap_mac::pick_application()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

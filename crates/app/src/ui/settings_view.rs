@@ -82,6 +82,20 @@ pub(crate) struct SettingsData {
     pub(crate) panel_assist_error: Option<SettingsError>,
     /// 未授权时开启助手 → 设置窗内确认模态（实验提示 + 权限说明）。
     pub(crate) panel_assist_enable_prompt: bool,
+    /// 访达 ⌘X 剪切开关（实验功能，settings.toml；默认关闭）。
+    pub(crate) finder_cut: bool,
+    /// ⌘X 剪切开关保存失败的内联错误。
+    pub(crate) finder_cut_error: Option<SettingsError>,
+    /// 未授权时开启 ⌘X 剪切 → 设置窗内确认模态。
+    pub(crate) finder_cut_enable_prompt: bool,
+    /// ⌘L 锁屏开关（实验功能，settings.toml；默认关闭）。
+    pub(crate) lock_screen: bool,
+    /// ⌘L 锁屏开关/排除名单保存失败的内联错误（显示在实验页上方卡片第三行下）。
+    pub(crate) lock_screen_error: Option<SettingsError>,
+    /// 未授权时开启 ⌘L 锁屏 → 设置窗内确认模态。
+    pub(crate) lock_screen_enable_prompt: bool,
+    /// ⌘L 锁屏排除应用（bundle_id + name）。
+    pub(crate) lock_excluded: Vec<crate::settings::ExcludedApp>,
     /// 当前更新阶段。
     pub(crate) update: crate::update::UpdatePhase,
     /// 关于分组内联错误。
@@ -177,6 +191,26 @@ pub(crate) enum SettingsAction {
     DismissPanelAssistEnable,
     /// 实验功能确认模态「启用」:落盘并启动授权/检测流程。
     ConfirmPanelAssistEnable,
+    /// 切换「访达 ⌘X 剪切」:关→开先弹确认模态(确认后才落盘)。
+    SetFinderCut(bool),
+    /// 「当前未授权，点击授权。」(⌘X 剪切行):注册并打开辅助功能设置页。
+    OpenFinderCutAuth,
+    /// ⌘X 剪切确认模态「取消」。
+    DismissFinderCutEnable,
+    /// ⌘X 剪切确认模态「启用」。
+    ConfirmFinderCutEnable,
+    /// 切换「⌘L 锁屏」:关→开先弹确认模态(确认后才落盘)。
+    SetLockScreen(bool),
+    /// 「当前未授权，点击授权。」(⌘L 锁屏行):注册并打开辅助功能设置页。
+    OpenLockScreenAuth,
+    /// ⌘L 锁屏确认模态「取消」。
+    DismissLockScreenEnable,
+    /// ⌘L 锁屏确认模态「启用」。
+    ConfirmLockScreenEnable,
+    /// 「＋ 添加应用…」:设置 pass 弹应用选择器并写入排除名单。
+    AddLockExcludedApp,
+    /// 移除排除应用（载荷 = bundle ID）。
+    RemoveLockExcludedApp(String),
     /// 切换「包含隐藏项」。
     SetHidden(bool),
     /// 切换「自动索引外接磁盘」主开关。
@@ -279,9 +313,61 @@ pub(crate) fn draw_body(ui: &mut egui::Ui, data: &SettingsData) -> BodyOutput {
     // 内同步 runModal 会重入 runloop,实机表现为整窗假死。必须画在滚动区之外，
     // 否则会随页面滚动。
     if data.panel_assist_enable_prompt {
-        draw_panel_assist_enable_modal(ui, &palette, &mut actions);
+        draw_enable_modal(ui, &palette, &panel_assist_modal_spec(), &mut actions);
+    }
+    if data.finder_cut_enable_prompt {
+        draw_enable_modal(ui, &palette, &finder_cut_modal_spec(), &mut actions);
+    }
+    if data.lock_screen_enable_prompt {
+        draw_enable_modal(ui, &palette, &lock_screen_modal_spec(), &mut actions);
     }
     BodyOutput { actions }
+}
+
+struct EnableModalSpec {
+    id: &'static str,
+    title: &'static str,
+    message: &'static str,
+    cancel: &'static str,
+    confirm: &'static str,
+    dismiss: SettingsAction,
+    confirm_action: SettingsAction,
+}
+
+fn panel_assist_modal_spec() -> EnableModalSpec {
+    EnableModalSpec {
+        id: "panel-assist-enable-prompt",
+        title: i18n::s().panel_assist_enable_title,
+        message: i18n::s().panel_assist_enable_message,
+        cancel: i18n::s().panel_assist_enable_cancel,
+        confirm: i18n::s().panel_assist_enable_confirm,
+        dismiss: SettingsAction::DismissPanelAssistEnable,
+        confirm_action: SettingsAction::ConfirmPanelAssistEnable,
+    }
+}
+
+fn finder_cut_modal_spec() -> EnableModalSpec {
+    EnableModalSpec {
+        id: "finder-cut-enable-prompt",
+        title: i18n::s().finder_cut_enable_title,
+        message: i18n::s().finder_cut_enable_message,
+        cancel: i18n::s().cancel,
+        confirm: i18n::s().panel_assist_enable_confirm,
+        dismiss: SettingsAction::DismissFinderCutEnable,
+        confirm_action: SettingsAction::ConfirmFinderCutEnable,
+    }
+}
+
+fn lock_screen_modal_spec() -> EnableModalSpec {
+    EnableModalSpec {
+        id: "lock-screen-enable-prompt",
+        title: i18n::s().lock_screen_enable_title,
+        message: i18n::s().lock_screen_enable_message,
+        cancel: i18n::s().cancel,
+        confirm: i18n::s().panel_assist_enable_confirm,
+        dismiss: SettingsAction::DismissLockScreenEnable,
+        confirm_action: SettingsAction::ConfirmLockScreenEnable,
+    }
 }
 
 /// 实验功能开启确认模态(「取消」/「启用」)。首按钮「取消」,回车不误开启。
@@ -289,12 +375,12 @@ pub(crate) fn draw_body(ui: &mut egui::Ui, data: &SettingsData) -> BodyOutput {
 /// 视觉沿用设置页 token:卡片底 + 1px 窗描边 + 10 圆角,标题 15pt、正文 12pt
 /// 次要色、按钮 13pt(主按钮系统蓝)。不使用 egui 默认 heading/button 样式,
 /// 与设置页其余部分保持同一设计语言。
-fn draw_panel_assist_enable_modal(
+fn draw_enable_modal(
     ui: &egui::Ui,
     palette: &SettingsPalette,
+    spec: &EnableModalSpec,
     actions: &mut Vec<SettingsAction>,
 ) {
-    let strings = i18n::s();
     let mut dismiss = false;
     let mut enable = false;
     let frame = egui::Frame::popup(ui.style())
@@ -304,21 +390,21 @@ fn draw_panel_assist_enable_modal(
         .stroke(egui::Stroke::new(1.0, palette.window_stroke))
         .inner_margin(egui::Margin::same(20))
         .corner_radius(egui::CornerRadius::same(CARD_RADIUS));
-    let _ = egui::Modal::new(egui::Id::unique("panel-assist-enable-prompt"))
+    let _ = egui::Modal::new(egui::Id::unique(spec.id))
         .frame(frame)
         .backdrop_color(egui::Color32::from_black_alpha(80))
         .show(ui.ctx(), |ui| {
             ui.set_max_width(380.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
-                egui::RichText::new(strings.panel_assist_enable_title)
+                egui::RichText::new(spec.title)
                     .font(ui_font::id(15.0))
                     .color(palette.text_primary),
             );
             ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(strings.panel_assist_enable_message)
+                    egui::RichText::new(spec.message)
                         .font(ui_font::id(12.0))
                         .color(palette.text_secondary),
                 )
@@ -327,7 +413,7 @@ fn draw_panel_assist_enable_modal(
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let enable_button = egui::Button::new(
-                    egui::RichText::new(strings.panel_assist_enable_confirm)
+                    egui::RichText::new(spec.confirm)
                         .font(ui_font::id(13.0))
                         .color(egui::Color32::WHITE),
                 )
@@ -340,7 +426,7 @@ fn draw_panel_assist_enable_modal(
                 }
                 ui.add_space(8.0);
                 let cancel_button = egui::Button::new(
-                    egui::RichText::new(strings.panel_assist_enable_cancel)
+                    egui::RichText::new(spec.cancel)
                         .font(ui_font::id(13.0))
                         .color(palette.control_text),
                 )
@@ -354,10 +440,10 @@ fn draw_panel_assist_enable_modal(
             });
         });
     if dismiss {
-        actions.push(SettingsAction::DismissPanelAssistEnable);
+        actions.push(spec.dismiss.clone());
     }
     if enable {
-        actions.push(SettingsAction::ConfirmPanelAssistEnable);
+        actions.push(spec.confirm_action.clone());
     }
 }
 
@@ -422,6 +508,20 @@ enum RowKind<'a> {
     AutoCheck,
     /// 保存面板目录助手行(开关 + 常驻说明;未授权时行尾带授权链接)。
     PanelAssist,
+    /// 访达 ⌘X 剪切行(开关 + 常驻说明;未授权时行尾带授权链接)。
+    FinderCut,
+    /// ⌘L 锁屏行(开关 + 常驻说明;未授权时行尾带授权链接)。
+    LockScreen,
+    /// 「排除应用」列表头行(标题 + 添加按钮)。
+    LockExcludeHeader,
+    /// 单条排除应用行(name 展示;移除 × 发 RemoveLockExcludedApp(bundle_id))。
+    LockExcludedApp {
+        index: usize,
+        name: &'a str,
+        bundle_id: &'a str,
+    },
+    /// 排除应用空态行。
+    LockExcludedEmpty,
     /// 「包含隐藏项」开关行。
     IncludeHidden,
     /// 卷主开关行(自动索引外接磁盘)。
@@ -811,7 +911,7 @@ fn draw_cli_page(
     draw_card(ui, full_w, None, &rows, data, palette, actions);
 }
 
-/// 实验页：保存面板目录助手。
+/// 实验页：保存面板目录助手 + 访达 ⌘X 剪切 + ⌘L 锁屏，下接排除应用卡片。
 fn draw_experimental_page(
     ui: &mut egui::Ui,
     full_w: f32,
@@ -820,47 +920,109 @@ fn draw_experimental_page(
     extra_h: f32,
     actions: &mut Vec<SettingsAction>,
 ) {
-    draw_panel_assist_page(ui, full_w, data, palette, extra_h, actions);
+    let panel_error = data.panel_assist_error.as_ref().map(SettingsError::text);
+    let cut_error = data.finder_cut_error.as_ref().map(SettingsError::text);
+    let lock_error = data.lock_screen_error.as_ref().map(SettingsError::text);
+    let rows = [
+        GroupRow {
+            kind: RowKind::PanelAssist,
+            spec: RowSpec::new(ROW_H)
+                .with_extra(extra_for(panel_error.is_some(), extra_h) + extra_h),
+            error: panel_error.as_deref(),
+            note: Some(i18n::s().row_panel_assist_desc),
+            note2: None,
+            hint: None,
+        },
+        GroupRow {
+            kind: RowKind::FinderCut,
+            spec: RowSpec::new(ROW_H).with_extra(extra_for(cut_error.is_some(), extra_h) + extra_h),
+            error: cut_error.as_deref(),
+            note: Some(i18n::s().row_finder_cut_desc),
+            note2: None,
+            hint: None,
+        },
+        GroupRow {
+            kind: RowKind::LockScreen,
+            spec: RowSpec::new(ROW_H)
+                .with_extra(extra_for(lock_error.is_some(), extra_h) + extra_h),
+            error: lock_error.as_deref(),
+            note: Some(i18n::s().row_lock_screen_desc),
+            note2: None,
+            hint: None,
+        },
+    ];
+    draw_card(ui, full_w, None, &rows, data, palette, actions);
+    ui.add_space(GROUP_GAP);
+    draw_lock_excluded_group(ui, full_w, data, palette, actions);
 }
 
-/// 保存面板目录助手行（无页内顶层标题）；保存失败错误行 + 常驻说明。
-fn draw_panel_assist_page(
+/// 排除应用卡片：Header（标题 + 添加按钮）+ 应用行；名单空时一行空态。
+fn draw_lock_excluded_group(
     ui: &mut egui::Ui,
     full_w: f32,
     data: &SettingsData,
     palette: &SettingsPalette,
-    extra_h: f32,
     actions: &mut Vec<SettingsAction>,
 ) {
-    let panel_error = data.panel_assist_error.as_ref().map(SettingsError::text);
-    // 支持行：保存失败错误（可选）+ 常驻说明，各占一行。
-    let extra = extra_for(panel_error.is_some(), extra_h) + extra_h;
-    let rows = [GroupRow {
-        kind: RowKind::PanelAssist,
-        spec: RowSpec::new(ROW_H).with_extra(extra),
-        error: panel_error.as_deref(),
-        note: Some(i18n::s().row_panel_assist_desc),
+    let mut rows = vec![GroupRow {
+        kind: RowKind::LockExcludeHeader,
+        spec: RowSpec::new(EXCLUDE_HEADER_H),
+        error: None,
+        note: None,
         note2: None,
         hint: None,
     }];
+    if data.lock_excluded.is_empty() {
+        rows.push(GroupRow {
+            kind: RowKind::LockExcludedEmpty,
+            spec: RowSpec::new(EXCLUDE_ROW_H),
+            error: None,
+            note: None,
+            note2: None,
+            hint: None,
+        });
+    } else {
+        rows.extend(
+            data.lock_excluded
+                .iter()
+                .enumerate()
+                .map(|(index, app)| GroupRow {
+                    kind: RowKind::LockExcludedApp {
+                        index,
+                        name: &app.name,
+                        bundle_id: &app.bundle_id,
+                    },
+                    spec: RowSpec::new(EXCLUDE_ROW_H),
+                    error: None,
+                    note: None,
+                    note2: None,
+                    hint: None,
+                }),
+        );
+    }
     draw_card(ui, full_w, None, &rows, data, palette, actions);
 }
 
-/// 保存面板目录助手行：左标签 + 右簇「[授权链接] [开关]」。
+/// 实验功能开关行：左标签 + 右簇「[授权链接] [开关]」。
 ///
-/// 已授权只画开关；未授权在开关左侧显示单条「当前未授权，点击授权。」链接
-/// （点击 → [`SettingsAction::OpenPanelAssistAuth`]，设置 pass 注册并打开
-/// 设备控制/数据访问页）。行下方常驻描述。
-fn draw_panel_assist_row(
+/// 已授权只画开关；未授权且开关开启时在开关左侧显示单条「当前未授权，点击授权。」
+/// 链接。目录助手/⌘X 剪切/⌘L 锁屏三行共用同一辅助功能权限与布局。
+#[allow(clippy::too_many_arguments)]
+fn draw_auth_toggle_row(
     ui: &mut egui::Ui,
     body: egui::Rect,
-    data: &SettingsData,
     palette: &SettingsPalette,
     actions: &mut Vec<SettingsAction>,
+    label: &str,
+    on: bool,
+    trusted: bool,
+    switch_id: &'static str,
+    auth_link_id: &'static str,
+    auth_action: SettingsAction,
+    toggle_action: SettingsAction,
 ) {
     let switch_size = egui::vec2(SWITCH_SIZE.0, SWITCH_SIZE.1);
-    let trusted = data.panel_assist_trusted;
-    let auth_link = (data.panel_assist && !trusted).then_some(i18n::s().panel_assist_unauthorized);
+    let auth_link = (on && !trusted).then_some(i18n::s().panel_assist_unauthorized);
     let link_w = auth_link
         .map(|label| text_width(ui, label, ADD_BUTTON_FONT))
         .unwrap_or(0.0);
@@ -871,7 +1033,7 @@ fn draw_panel_assist_row(
     let control = draw_row_label(
         ui,
         body,
-        i18n::s().row_panel_assist,
+        label,
         egui::vec2(cluster_w, switch_size.y),
         palette,
     );
@@ -891,29 +1053,206 @@ fn draw_panel_assist_row(
             egui::vec2(link_w, ADD_BUTTON_H),
         )
     });
-    if let (Some(label), Some(rect)) = (auth_link, link_rect) {
+    if let (Some(link_label), Some(rect)) = (auth_link, link_rect) {
         if draw_reset_text_button(
             ui,
             rect,
-            "settings-panel-assist-auth",
-            label,
+            auth_link_id,
+            link_label,
             palette.text_secondary,
             palette.text_primary,
             true,
             palette,
         ) {
-            actions.push(SettingsAction::OpenPanelAssistAuth);
+            actions.push(auth_action);
         }
     }
-    if draw_switch(
+    if draw_switch(ui, switch, on, switch_id, palette) {
+        actions.push(toggle_action);
+    }
+}
+
+/// 保存面板目录助手行：左标签 + 右簇「[授权链接] [开关]」。
+///
+/// 行下方常驻描述；授权链接发 [`SettingsAction::OpenPanelAssistAuth`]（设置
+/// pass 注册并打开设备控制/数据访问页）。
+fn draw_panel_assist_row(
+    ui: &mut egui::Ui,
+    body: egui::Rect,
+    data: &SettingsData,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    draw_auth_toggle_row(
         ui,
-        switch,
+        body,
+        palette,
+        actions,
+        i18n::s().row_panel_assist,
         data.panel_assist,
+        data.panel_assist_trusted,
         "settings-panel-assist",
+        "settings-panel-assist-auth",
+        SettingsAction::OpenPanelAssistAuth,
+        SettingsAction::SetPanelAssist(!data.panel_assist),
+    );
+}
+
+/// ⌘X 剪切行：左标签 + 右簇「[授权链接] [开关]」。
+fn draw_finder_cut_row(
+    ui: &mut egui::Ui,
+    body: egui::Rect,
+    data: &SettingsData,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    draw_auth_toggle_row(
+        ui,
+        body,
+        palette,
+        actions,
+        i18n::s().row_finder_cut,
+        data.finder_cut,
+        data.panel_assist_trusted,
+        "settings-finder-cut",
+        "settings-finder-cut-auth",
+        SettingsAction::OpenFinderCutAuth,
+        SettingsAction::SetFinderCut(!data.finder_cut),
+    );
+}
+
+/// ⌘L 锁屏行：左标签 + 右簇「[授权链接] [开关]」。
+fn draw_lock_screen_row(
+    ui: &mut egui::Ui,
+    body: egui::Rect,
+    data: &SettingsData,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    draw_auth_toggle_row(
+        ui,
+        body,
+        palette,
+        actions,
+        i18n::s().row_lock_screen,
+        data.lock_screen,
+        data.panel_assist_trusted,
+        "settings-lock-screen",
+        "settings-lock-screen-auth",
+        SettingsAction::OpenLockScreenAuth,
+        SettingsAction::SetLockScreen(!data.lock_screen),
+    );
+}
+
+/// 排除应用卡片 Header：左标题 + 右「＋ 添加应用…」按钮。
+fn draw_lock_exclude_header(
+    ui: &mut egui::Ui,
+    body: egui::Rect,
+    palette: &SettingsPalette,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let add_w =
+        text_width(ui, i18n::s().lock_exclude_add, ADD_BUTTON_FONT) + 2.0 * ADD_BUTTON_PAD_X;
+    let control = draw_row_label(
+        ui,
+        body,
+        i18n::s().lock_exclude_group,
+        egui::vec2(add_w, ADD_BUTTON_H),
+        palette,
+    );
+    let rect = egui::Rect::from_min_size(control.min, egui::vec2(add_w, control.height()));
+    if draw_add_button(
+        ui,
+        rect,
+        "settings-lock-exclude-add",
+        i18n::s().lock_exclude_add,
+        false,
         palette,
     ) {
-        actions.push(SettingsAction::SetPanelAssist(!data.panel_assist));
+        actions.push(SettingsAction::AddLockExcludedApp);
     }
+}
+
+/// 排除应用行（40）：应用名 13pt + 右侧移除 ×14。
+fn draw_lock_excluded_row(
+    ui: &mut egui::Ui,
+    row: egui::Rect,
+    index: usize,
+    name: &str,
+    bundle_id: &str,
+    palette: &SettingsPalette,
+) -> Option<SettingsAction> {
+    let remove = row_remove_rect(row);
+    let name_rect = egui::Rect::from_min_max(
+        egui::pos2(row.left() + ROW_PAD_X, row.top()),
+        egui::pos2(remove.left() - LABEL_CONTROL_GAP, row.bottom()),
+    );
+    draw_text(
+        ui,
+        name_rect,
+        name,
+        LABEL_FONT,
+        palette.text_primary,
+        egui::Align2::LEFT_CENTER,
+    );
+
+    let clicked = draw_row_remove_button(
+        ui,
+        remove,
+        ui.scope_id().with(("settings-lock-exclude-remove", index)),
+        false,
+        palette,
+    );
+    clicked.then(|| SettingsAction::RemoveLockExcludedApp(bundle_id.to_owned()))
+}
+
+/// 排除应用空态（名单为空时显示）。
+fn draw_lock_excluded_empty(ui: &egui::Ui, row: egui::Rect, palette: &SettingsPalette) {
+    draw_centered_empty(ui, row, i18n::s().lock_exclude_empty, palette);
+}
+
+/// 行尾移除 × 几何（右对齐，与行同高居中）。
+fn row_remove_rect(row: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(
+            row.right() - ROW_PAD_X - REMOVE_ICON,
+            row.center().y - REMOVE_ICON / 2.0,
+        ),
+        egui::Vec2::splat(REMOVE_ICON),
+    )
+}
+
+/// 行尾移除 × 按钮（14×14）。返回 true = 本帧点击且未禁用。
+fn draw_row_remove_button(
+    ui: &egui::Ui,
+    remove: egui::Rect,
+    id: egui::Id,
+    busy: bool,
+    palette: &SettingsPalette,
+) -> bool {
+    let response = ui.interact(
+        remove,
+        id,
+        if busy {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click()
+        },
+    );
+    let response = if busy {
+        response.on_hover_cursor(egui::CursorIcon::NotAllowed)
+    } else {
+        response
+    };
+    let color = if busy {
+        palette.remove_icon.gamma_multiply(0.5)
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        palette.text_primary
+    } else {
+        palette.remove_icon
+    };
+    draw_remove_icon(ui.painter(), remove, color);
+    !busy && response.clicked()
 }
 
 /// 索引组：Header 52（排除目录 + 添加按钮）+ 目录行 40；列表空时一行空态。
@@ -1634,6 +1973,20 @@ fn draw_row_body(
             draw_language_field(ui, control, data.language, palette, actions);
         }
         RowKind::PanelAssist => draw_panel_assist_row(ui, body, data, palette, actions),
+        RowKind::FinderCut => draw_finder_cut_row(ui, body, data, palette, actions),
+        RowKind::LockScreen => draw_lock_screen_row(ui, body, data, palette, actions),
+        RowKind::LockExcludeHeader => draw_lock_exclude_header(ui, body, palette, actions),
+        RowKind::LockExcludedApp {
+            index,
+            name,
+            bundle_id,
+        } => {
+            if let Some(action) = draw_lock_excluded_row(ui, body, index, name, bundle_id, palette)
+            {
+                actions.push(action);
+            }
+        }
+        RowKind::LockExcludedEmpty => draw_lock_excluded_empty(ui, body, palette),
         RowKind::PaletteKeys => {
             let control = draw_row_label(
                 ui,
@@ -2343,8 +2696,15 @@ fn draw_exclude_header_controls(
     ) {
         actions.push(SettingsAction::ResetExcludes);
     }
-    if let Some(action) = draw_add_button(ui, add, busy, palette) {
-        actions.push(action);
+    if draw_add_button(
+        ui,
+        add,
+        "settings-add-dir",
+        i18n::s().add_folder,
+        busy,
+        palette,
+    ) {
+        actions.push(SettingsAction::AddExclude);
     }
 }
 
@@ -2402,17 +2762,19 @@ fn draw_reset_text_button(
     }
 }
 
-/// 「＋ 添加目录…」按钮（高 28、圆角 7、12pt；宽随文案）。
-/// not busy 时点击 → [`SettingsAction::AddExclude`]；busy 时置灰/禁用。
+/// 卡片添加按钮（高 28、圆角 7、12pt；宽随文案）。
+/// 返回 true = 本帧点击且启用；busy 时置灰/禁用。
 fn draw_add_button(
     ui: &mut egui::Ui,
     rect: egui::Rect,
+    id: &'static str,
+    label: &str,
     busy: bool,
     palette: &SettingsPalette,
-) -> Option<SettingsAction> {
+) -> bool {
     let response = ui.interact(
         rect,
-        ui.scope_id().with("settings-add-dir"),
+        ui.scope_id().with(id),
         if busy {
             egui::Sense::hover()
         } else {
@@ -2442,15 +2804,15 @@ fn draw_add_button(
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
-        i18n::s().add_folder,
+        label,
         ui_font::id(ADD_BUTTON_FONT),
         text_color,
     );
     if busy {
         let _ = response.on_hover_cursor(egui::CursorIcon::NotAllowed);
-        None
+        false
     } else {
-        response.clicked().then_some(SettingsAction::AddExclude)
+        response.clicked()
     }
 }
 
@@ -2471,13 +2833,7 @@ fn draw_dir_row(
     );
     draw_folder_icon(&painter, icon, palette.text_secondary);
 
-    let remove = egui::Rect::from_min_size(
-        egui::pos2(
-            row.right() - ROW_PAD_X - REMOVE_ICON,
-            row.center().y - REMOVE_ICON / 2.0,
-        ),
-        egui::Vec2::splat(REMOVE_ICON),
-    );
+    let remove = row_remove_rect(row);
     let path_rect = egui::Rect::from_min_max(
         egui::pos2(icon.right() + FOLDER_ICON_GAP, row.top()),
         egui::pos2(remove.left() - LABEL_CONTROL_GAP, row.bottom()),
@@ -2491,53 +2847,35 @@ fn draw_dir_row(
         egui::Align2::LEFT_CENTER,
     );
 
-    let response = ui.interact(
+    let clicked = draw_row_remove_button(
+        ui,
         remove,
         ui.scope_id().with(("settings-remove-dir", index)),
-        if busy {
-            egui::Sense::hover()
-        } else {
-            egui::Sense::click()
-        },
+        busy,
+        palette,
     );
-    let response = if busy {
-        response.on_hover_cursor(egui::CursorIcon::NotAllowed)
-    } else {
-        response
-    };
-    let color = if busy {
-        palette.remove_icon.gamma_multiply(0.5)
-    } else if response.hovered() || response.is_pointer_button_down_on() {
-        palette.text_primary
-    } else {
-        palette.remove_icon
-    };
-    draw_remove_icon(&painter, remove, color);
-    (!busy && response.clicked()).then(|| SettingsAction::RemoveExclude(path.to_owned()))
+    clicked.then(|| SettingsAction::RemoveExclude(path.to_owned()))
 }
 
-/// 排除目录空态（真实列表为空时显示；加载/错误提示可与之并存）。
-/// 卷空态行(文案与排除目录空态不同:挂载语义)。
-fn draw_volumes_empty(ui: &egui::Ui, row: egui::Rect, palette: &SettingsPalette) {
+/// 居中空态行（次要色 13pt）。
+fn draw_centered_empty(ui: &egui::Ui, row: egui::Rect, text: &str, palette: &SettingsPalette) {
     draw_text(
         ui,
         row.shrink2(egui::vec2(ROW_PAD_X, 0.0)),
-        i18n::s().volumes_none,
+        text,
         LABEL_FONT,
         palette.text_secondary,
         egui::Align2::CENTER_CENTER,
     );
+}
+
+/// 卷空态行(文案与排除目录空态不同:挂载语义)。
+fn draw_volumes_empty(ui: &egui::Ui, row: egui::Rect, palette: &SettingsPalette) {
+    draw_centered_empty(ui, row, i18n::s().volumes_none, palette);
 }
 
 fn draw_excluded_empty(ui: &egui::Ui, row: egui::Rect, palette: &SettingsPalette) {
-    draw_text(
-        ui,
-        row.shrink2(egui::vec2(ROW_PAD_X, 0.0)),
-        i18n::s().excluded_empty,
-        LABEL_FONT,
-        palette.text_secondary,
-        egui::Align2::CENTER_CENTER,
-    );
+    draw_centered_empty(ui, row, i18n::s().excluded_empty, palette);
 }
 
 /// 单行文本（按 rect 宽截断；垂直居中，水平按 `align`）。
@@ -2685,6 +3023,13 @@ mod tests {
             panel_assist_trusted: true,
             panel_assist_error: None,
             panel_assist_enable_prompt: false,
+            finder_cut: true,
+            finder_cut_error: None,
+            finder_cut_enable_prompt: false,
+            lock_screen: true,
+            lock_screen_error: None,
+            lock_screen_enable_prompt: false,
+            lock_excluded: Vec::new(),
             update: crate::update::UpdatePhase::Idle,
             update_error: None,
             volumes: VolumesData::default(),
@@ -3141,15 +3486,241 @@ mod tests {
         assert!(!labels.contains(&i18n::s().row_font_size));
     }
 
+    /// 实验页三行:目录助手 + ⌘X 剪切 + ⌘L 锁屏;不得串入其它页。
+    /// 突变「第三行 kind 漏接」→ 第三条断言必红。
     #[test]
-    fn experimental_page_has_panel_assist_row_only() {
+    fn experimental_page_has_three_rows() {
         let mut data = layout_test_data();
         data.active_tab = SettingsTab::Experimental;
         let out = run_body(&data);
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();
         assert!(labels.contains(&i18n::s().row_panel_assist));
+        assert!(labels.contains(&i18n::s().row_finder_cut));
+        assert!(labels.contains(&i18n::s().row_lock_screen));
         assert!(!labels.contains(&i18n::s().row_excluded));
+    }
+
+    /// ⌘L 锁屏行:未授权且开关开时行尾出现授权链接;关态不出现。
+    /// 突变「auth_link 条件反过来」→ 第一条断言必红。
+    #[test]
+    fn lock_screen_row_shows_auth_link_when_untrusted() {
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.panel_assist = false;
+        data.finder_cut = false; // 隔离:链接只能由 ⌘L 锁屏行产生
+        data.lock_screen = true;
+        data.panel_assist_trusted = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+
+        data.lock_screen = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(!labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+    }
+
+    /// ⌘L 锁屏确认模态渲染标题/取消/启用。
+    /// 突变把 lock_screen_enable_prompt 分支删掉 → 断言必红。
+    #[test]
+    fn lock_screen_enable_prompt_modal_renders() {
+        let data = SettingsData {
+            lock_screen_enable_prompt: true,
+            ..with_tab(layout_test_data(), SettingsTab::Experimental)
+        };
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let _ = run_frame(&ctx, &data, Vec::new());
+        let out = run_frame(&ctx, &data, Vec::new()).0;
+        let texts = all_texts(&out);
+        let strings = i18n::s();
+        find_text(&texts, strings.lock_screen_enable_title);
+        find_text(&texts, strings.panel_assist_enable_confirm);
+        find_text(&texts, strings.cancel);
+    }
+
+    /// 排除应用卡片:标题、添加按钮、空态;有应用时逐行显示应用名。
+    /// 突变「空态条件反过来」→ 第一段断言必红。
+    #[test]
+    fn lock_excluded_card_renders_empty_and_rows() {
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.lock_excluded = Vec::new();
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(labels.iter().any(|l| l == i18n::s().lock_exclude_group));
+        assert!(labels.iter().any(|l| l == i18n::s().lock_exclude_add));
+        assert!(labels.iter().any(|l| l == i18n::s().lock_exclude_empty));
+
+        data.lock_excluded = vec![crate::settings::ExcludedApp {
+            bundle_id: "com.apple.Safari".into(),
+            name: "Safari".into(),
+        }];
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(labels.iter().any(|l| l == "Safari"));
+        assert!(!labels.iter().any(|l| l == i18n::s().lock_exclude_empty));
+    }
+
+    /// ⌘L 锁屏开关中心（右对齐，几何公式同自启/助手开关）。
+    fn lock_screen_switch_center(out: &egui::FullOutput) -> egui::Pos2 {
+        let label = text_center(find_text(&all_texts(out), i18n::s().row_lock_screen));
+        egui::pos2(
+            SETTINGS_W - CONTENT_PAD.1 - ROW_PAD_X - SWITCH_SIZE.0 / 2.0,
+            label.y,
+        )
+    }
+
+    /// 点击 ⌘L 锁屏开关 → 回传目标态（开→关、关→开两个方向）。
+    /// 突变「反转开关方向（去掉取反）」→ 断言必红。
+    #[test]
+    fn lock_screen_click_emits_toggle_action() {
+        for (current, expected) in [(true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(egui::Visuals::dark());
+            let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+            data.lock_screen = current;
+            let (out, _) = run_frame(&ctx, &data, Vec::new());
+            let output = click_at(&ctx, &data, lock_screen_switch_center(&out));
+            assert_eq!(
+                output.actions,
+                vec![SettingsAction::SetLockScreen(expected)],
+                "当前 {current} 应请求 {expected}"
+            );
+        }
+    }
+
+    /// 未授权且 lock_screen=true 时点击授权链接 → OpenLockScreenAuth。
+    #[test]
+    fn lock_screen_auth_link_click_emits_open_auth() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.panel_assist = false;
+        data.finder_cut = false;
+        data.lock_screen = true;
+        data.panel_assist_trusted = false;
+        let (out, _) = run_frame(&ctx, &data, Vec::new());
+        let pos = text_button_center(&out, i18n::s().panel_assist_unauthorized);
+        let output = click_at(&ctx, &data, pos);
+        assert_eq!(output.actions, vec![SettingsAction::OpenLockScreenAuth]);
+    }
+
+    /// 点击「＋ 添加应用…」→ AddLockExcludedApp。
+    #[test]
+    fn lock_exclude_add_click_emits_add_action() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        let (out, _) = run_frame(&ctx, &data, Vec::new());
+        let pos = text_center(find_text(&all_texts(&out), i18n::s().lock_exclude_add));
+        let output = click_at(&ctx, &data, pos);
+        assert_eq!(output.actions, vec![SettingsAction::AddLockExcludedApp]);
+    }
+
+    /// 有排除应用时点击移除 × → RemoveLockExcludedApp(bundle_id)。
+    /// 突变「移除点击不产生动作」→ 断言必红。
+    #[test]
+    fn lock_exclude_remove_click_emits_exact_bundle_id() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.lock_excluded = vec![crate::settings::ExcludedApp {
+            bundle_id: "com.apple.Safari".into(),
+            name: "Safari".into(),
+        }];
+        let (out, _) = run_frame(&ctx, &data, Vec::new());
+        let pos = remove_button_center(&out, "Safari");
+        let output = click_at(&ctx, &data, pos);
+        assert_eq!(
+            output.actions,
+            vec![SettingsAction::RemoveLockExcludedApp(
+                "com.apple.Safari".to_owned()
+            )]
+        );
+    }
+
+    /// 模态「取消」/「启用」点击 → DismissLockScreenEnable / ConfirmLockScreenEnable。
+    /// 突变「确认动作指向错误变体」→ 对应断言必红。
+    #[test]
+    fn lock_screen_modal_click_emits_dismiss_or_confirm() {
+        for (label, expected) in [
+            (i18n::s().cancel, SettingsAction::DismissLockScreenEnable),
+            (
+                i18n::s().panel_assist_enable_confirm,
+                SettingsAction::ConfirmLockScreenEnable,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(egui::Visuals::dark());
+            let data = SettingsData {
+                lock_screen_enable_prompt: true,
+                ..with_tab(layout_test_data(), SettingsTab::Experimental)
+            };
+            // Modal Area 首帧注册、次帧出图;预热两帧后文本与按钮才可点击。
+            let _ = run_frame(&ctx, &data, Vec::new());
+            let (out, _) = run_frame(&ctx, &data, Vec::new());
+            let pos = text_center(find_text(&all_texts(&out), label));
+            let output = click_at(&ctx, &data, pos);
+            assert_eq!(output.actions, vec![expected], "点击 {label:?}");
+        }
+    }
+
+    /// ⌘X 剪切行:未授权且开关开时行尾出现授权链接;关态不出现。
+    /// 突变「auth_link 条件反过来」→ 第一条断言必红。
+    #[test]
+    fn finder_cut_row_shows_auth_link_when_untrusted() {
+        let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
+        data.finder_cut = true;
+        data.panel_assist = false; // 隔离:链接只能由 ⌘X 剪切行产生
+        data.lock_screen = false; // 隔离:避免 ⌘L 锁屏行产生同名链接
+        data.panel_assist_trusted = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+
+        data.finder_cut = false;
+        let labels: Vec<String> = all_texts(&run_body(&data))
+            .iter()
+            .map(|t| t.galley.text().to_owned())
+            .collect();
+        assert!(!labels
+            .iter()
+            .any(|l| l == i18n::s().panel_assist_unauthorized));
+    }
+
+    /// ⌘X 剪切确认模态:渲染标题/取消/启用。
+    /// 突变把 finder_cut_enable_prompt 分支删掉 → 断言必红。
+    #[test]
+    fn finder_cut_enable_prompt_modal_renders() {
+        let data = SettingsData {
+            finder_cut_enable_prompt: true,
+            ..with_tab(layout_test_data(), SettingsTab::Experimental)
+        };
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let _ = run_frame(&ctx, &data, Vec::new());
+        let out = run_frame(&ctx, &data, Vec::new()).0;
+        let texts = all_texts(&out);
+        let strings = i18n::s();
+        find_text(&texts, strings.finder_cut_enable_title);
+        find_text(&texts, strings.panel_assist_enable_confirm);
+        find_text(&texts, strings.cancel);
     }
 
     /// 实验页保存失败错误行与常驻说明必须各占一行；突变让错误行不计 extra
@@ -3251,7 +3822,11 @@ mod tests {
                 ],
                 SettingsTab::Index => &[i18n::s().group_volumes, i18n::s().row_excluded],
                 SettingsTab::Advanced => &[i18n::s().row_cli_tool],
-                SettingsTab::Experimental => &[i18n::s().row_panel_assist],
+                SettingsTab::Experimental => &[
+                    i18n::s().row_panel_assist,
+                    i18n::s().row_finder_cut,
+                    i18n::s().row_lock_screen,
+                ],
                 SettingsTab::About => &[i18n::s().row_version, i18n::s().row_auto_check],
             };
             for label in expected {
@@ -4216,6 +4791,8 @@ mod tests {
         ctx.set_visuals(egui::Visuals::dark());
         let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
         data.panel_assist_trusted = false;
+        data.finder_cut = false; // 隔离:链接只能由目录助手行产生
+        data.lock_screen = false; // 隔离:避免 ⌘L 锁屏行产生同名链接
         let (out, _) = run_frame(&ctx, &data, Vec::new());
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();
@@ -4260,6 +4837,8 @@ mod tests {
         let mut data = with_tab(layout_test_data(), SettingsTab::Experimental);
         data.panel_assist = false;
         data.panel_assist_trusted = false;
+        data.finder_cut = false; // 隔离:避免 ⌘X 剪切行产生同名链接
+        data.lock_screen = false; // 隔离:避免 ⌘L 锁屏行产生同名链接
         let out = run_body(&data);
         let texts = all_texts(&out);
         let labels: Vec<&str> = texts.iter().map(|text| text.galley.text()).collect();

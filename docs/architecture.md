@@ -165,6 +165,19 @@ App 需要与 CLI 同款协议与客户端行为(连接 / 按需 stat / 离线�
 - `dialog_navigator`:跳转状态机与执行层——⌘⇧G 唤出「前往文件夹」后,按 AX 直设路径优先、剪贴板 ⌘V 降级;AX CF 层调用与合成键在后台线程执行。跳转基线在浮层唤起期后台预采集(`panel_baseline_collect`:窗口集 + 可写输入框集),Go-to 候选必须落在基线后的新窗口,旧窗口内的文件名框一律排除,避免字段引用重建导致误覆盖;回车后直接消费,避免同步 AX 树遍历(~80ms)。浮层请求经 `dispatch2::DispatchQueue::main().exec_async` 在绘制 pass 结束后执行「原生隐藏 + 启动跳转」:既绕开 ROOT 隐藏窗口 100ms 重绘节流,又保证 `orderOut` 不在浮层自身重绘回调内(否则宿主面板拿不回键盘焦点,⌘⇧G 落空,2026-11-06 实机)。
 - 浮层视口(deferred + 常驻):按面板 frame 定位,↑↓/点击选目录,↵/双击提交,Esc 按宿主 pid 屏蔽本次面板。跳转成功(Done)后浮层被动复现(`overlay_show_passive`:定位 + `orderFrontRegardless`,**不 makeKey**),输入/结果/选中保留,键盘焦点留在宿主保存面板(可继续输入文件名/保存);点击非 key 浮层会让本进程成为前台,二次跳转时 navigator 先激活宿主并用 AX 将保存面板 raise 为 main/focused,再发 ⌘⇧G。FellBack 显示「路径已复制」;Esc 关闭仍清空状态。
 
+### 访达 ⌘X 剪切（实验）
+
+- `finder_cut`：跨平台纯逻辑——相位状态机（Idle/Arming/Armed + 剪贴板代数）、键位分类（主线程用 `UCKeyTranslate` cmdKey 动作预解析 `KeyMap{cut,paste}` 写入原子，布局不可用回落 ANSI，启动/前台切换/输入源通知刷新；tap 线程只做键码比较）、HUD 时序与定位。
+- `key_tap_mac`（与 ⌘L 锁屏共用）：访达 ⌘X 剪切路径只在访达前台启用；⌘X 吞掉并合成 ⌘C，主线程按剪贴板代数记「已剪切」；⌘V 吞掉并合成 ⌥⌘V，移动仍由 Finder 完成（⌘Z、冲突弹窗、鉴权均为原生）；Esc 取消并清空剪贴板（代数相符才清）。焦点判定在 tap 线程内同步查 AX（`AXFocusedUIElement`，0.1s 上限，`.cannotComplete` 按文本放行）；生效期持 `userInitiatedAllowingIdleSystemSleep` 抑制 App Nap。HUD 为原生 borderless NSWindow（HUDWindow 材质 + SF Symbol 剪刀），不抢焦点、不常驻；普通 NSWindow 不能进入他人全屏 Space，全屏访达下 HUD 可能不显示（已知限制）。
+- 已知限制：图标不变淡（Finder 无接口）；只能键盘，Finder 菜单「粘贴」不受影响；父目录展开的子文件夹/标签父目录内粘贴失效（Finder 自身缺陷）；macOS 27 的 TIS 查询必须在主线程，因此键码表预解析而非逐键翻译。
+
+### ⌘L 锁屏（实验）
+
+- `lock_screen`：跨平台纯逻辑——触发判定（`lock_trigger`）、排除名单增删查（bundle ID 精确匹配）、确认门。
+- 与访达 ⌘X 剪切共用 `key_tap_mac` 单一会话级 tap：`want = (finder_cut && 前台访达) || (lock_screen && 前台不在排除名单)`，`platform::key_hooks_sync(KeyHookConfig)` 主线程同步。锁屏路径不查 AX 焦点。
+- 锁屏触发：`dlopen` 私有 `login.framework` 的 `SACLockScreenImmediate`（返回 0 = 成功）；不可用/返回非 0 回退合成系统 `⌃⌘Q`（`MCE_LOCK_FORCE_SYNTH=1` 可强制回退）。
+- 设置：实验页第三行独立开关（默认关闭）+「排除应用」列表（默认空，`NSOpenPanel` 选 `.app`，写入 `settings.toml` 的 `[[lock_screen_excluded]]`）。
+
 ## v2.5 增补:CLI 集成(实现态摘要)
 
 设计推导见 `specs/cli-integration-v2.5/design.md`。

@@ -61,6 +61,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.2 事件 tap：会话级，只在访达前台时启用
 
+> 2026-12-15 修订：本功能与「⌘L 锁屏」共用同一运行时，模块定名 `key_tap_mac`；锁屏开启时 tap 全局启用（本功能自身的启用条件不变）。见 `2026-12-15-cmd-l-lock-design.md` §3.2。
+
 - 会话级事件 tap（`kCGSessionEventTap` + head insert）；监听掩码含 keyDown 与 keyUp（keyUp 只用于收尾吞掉被处理键的松开）。
 - 前台应用切换（NSWorkspace 激活通知）时只改 tap 启用位：Finder 在前台 → `CGEventTapEnable(true)`，其余应用 → 禁用。禁用期间系统不向 tap 投递事件，其它应用按键零唤醒。五个开源实现全部使用会话级 tap，无一使用按 pid 的 tap。
 - 回调再核对一次前台 pid（原子），防前台切换观察者竞态的瞬间。
@@ -83,7 +85,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 | 相位 | 含义 | 进入 | 离开 |
 |---|---|---|---|
 | Idle | 无剪切 | 初始 / 关闭开关 | ⌘X（非文本焦点）→ Arming |
-| Arming | 已发 ⌘C，等剪贴板出现变化（≤2 秒） | ⌘X | 变化且含文件 URL → Armed；变化但不含文件 URL → Idle；超时 → Idle；期间再按 ⌘X → 重新开始 |
+| Arming | 已发 ⌘C，等剪贴板出现变化（≤2 秒） | ⌘X | 变化且含文件 URL → Armed；变化但不含文件 URL → 继续等待至 2 秒超时（容忍 Finder 多步写入）；超时 → Idle；期间再按 ⌘X → 重新开始 |
 | Armed | 已剪切，记录代数 g 与 settle 截止 | Arming 成功 | settle 窗内再变化 → 更新 g（同一次复制的多步写入）；窗外再变化 → 惰性失效；⌘V：g 相符 → 吞掉合成 ⌥⌘V 并回 Idle；不相符 → 回 Idle 放行；Esc → 通知主线程取消并回 Idle；关闭开关 → Idle |
 
 - `before`（发 ⌘C 前的代数）必须在发 ⌘C 之前读，因此「读代数 + 发 ⌘C + 轮询」全部在主线程（`NSPasteboard` 访问统一在主线程）。tap 回调只触发一次「开始剪切」通知。
@@ -96,7 +98,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.5 键位与重复键
 
-- 候选按键到达时用 `UCKeyTranslate`（键动作取 `cmdKey`）把键码翻译成「按住 ⌘ 时输入的字符」，与 `"x"` / `"v"` 比较；布局读不到时回落 ANSI 键码（X = 0x07，V = 0x09）。Esc 恒为 0x35。
+> 2026-12-16 实机修订（见 `2026-12-13-finder-cut-probe-findings.md`）：macOS 27 的 `TISGetInputSourceProperty` 内部断言主队列，非主线程调用 SIGTRAP。改为**主线程预解析键码表**：用 `UCKeyTranslate`（键动作取 `cmdKey`）遍历 0..128 键码，找出 `'x'`/`'v'` 对应的虚拟键码写入原子 `KEY_CUT`/`KEY_PASTE`（布局不可用时回落 ANSI X=0x07/V=0x09；由 `LMGetKbdType` 提供键盘类型），在启动、前台切换与 `kTISNotifySelectedKeyboardInputSourceChanged` 通知时刷新；tap 回调只读原子做键码比较，不调 TIS/UCKeyTranslate。Esc 恒为 0x35。
+
 - 理由：重排布局（Dvorak/Colemak）下 X 不在 0x07；非拉丁布局（俄文、阿拉伯文）下字符不是 x，但 Finder 的快捷键按布局的 Command 层映射——`UCKeyTranslate` 的 cmdKey 动作同时覆盖这两种情形（ahmadawais/cut 已发布的做法）。CutX 的「读物理键」只覆盖非拉丁布局。
 - 修饰位只认设备无关位；⌘X / ⌘V 要求恰好只有 ⌘，Esc 要求无修饰键；Caps Lock、fn、小键盘位忽略。带 ⇧/⌥/⌃ 的组合一律放行。
 - 只处理首次按下（`kCGKeyboardEventAutorepeat == 0`）。被处理键的自动重复与 keyUp 一并吞掉（held 集合），以免按住 ⌘V 在移动后再粘一份拷贝、按住 ⌘X 反复合成 ⌘C；同一键码出现新的首次按下时重置 held（处理漏掉的 keyUp）。
@@ -111,7 +114,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 
 ### 3.7 HUD
 
-- 原生 NSPanel：不可成为 key（`canBecomeKeyWindow = false`）、忽略鼠标事件、不激活 App；HUD 显示期间按键全部照常进 Finder。
+- 原生 borderless NSWindow（2026-12-16 修订：设计原写 NSPanel；项目实测 NSPanel 构造会丢失 vibrancy 材质，故沿用普通 NSWindow + HUDWindow 材质）：不可成为 key、忽略鼠标事件、不激活 App；HUD 显示期间按键全部照常进 Finder。collectionBehavior `CanJoinAllSpaces | FullScreenAuxiliary | Transient`；普通 NSWindow 无法进入他人全屏 Space，全屏访达下 HUD 可能不显示（已知限制）。
 - 文案：
   - 剪切 `已剪切 {n} 个项目 · esc 取消`
   - 取消 `已取消剪切`
@@ -121,6 +124,8 @@ Finder keyDown Esc（Armed，焦点非文本）
 - 首次剪切才创建，淡出后释放，隐藏态零常驻。
 
 ### 3.8 生命周期
+
+> 2026-12-15 修订：启停入口为 `platform::key_hooks_sync(KeyHookConfig)`（与 ⌘L 锁屏共用），运行期文件 `platform/key_tap_mac.rs`；本节其余语义不变。
 
 - 生效条件 = 开关开启 ∧ 辅助功能已授权。
 - 首次成立：解析前台 Finder → 创建会话级 tap（启用位按当前前台决定）→ 注册前台切换观察者 → 持有一个 `userInitiatedAllowingIdleSystemSleep` 的 process activity（cmdX 实测：无界面时 App Nap 会让 tap 回调超时、系统随后禁用 tap）。
@@ -164,7 +169,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 - 关→开先弹应用内确认模态（行为说明 + 权限说明，取消 / 启用），确认后才写设置；与目录助手同款，不使用原生 `NSAlert.runModal`。
 - 未授权：确认后调用 `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` 注册并打开辅助功能设置页；行尾显示授权链接；授权后按 §3.8 生效。
 - 授权等待器与授权跃迁检测泛化为两个功能共用（`refresh_panel_assist_trust_shared` 扩为两个开关的生效条件重算）。
-- 托盘待授权项条件扩为「任一依赖辅助功能的功能开启且未授权」；文案按组合：仅目录助手 / 仅 ⌘X 剪切 / 两者都有。
+- 托盘待授权项条件扩为「任一依赖辅助功能的功能开启且未授权」；文案按组合：仅目录助手 / 仅 ⌘X 剪切 / 两者都有。（2026-12-15 修订：加入 ⌘L 锁屏 后改为三项通用，见 lock 设计 §3.4。）
 - 启动时不弹窗：开关已开但未授权时只挂托盘待授权项与授权监视器。
 - 权限入口名称随 macOS 版本变化：26 及更早为「辅助功能」，27.0–27.2 为「设备控制和数据访问」，27.3+ 为「System & App Protection Override」且系统不再自动弹授权（Command X FAQ 记载）。文案沿用项目现有「设备控制和数据访问」；面板深链不变（`…?Privacy_Accessibility`）。
 

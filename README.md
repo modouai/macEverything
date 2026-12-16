@@ -25,6 +25,8 @@ Coverage: your home directory, `/Applications` and local external volumes (netwo
 - **Floating bar (⌥Space)**: appears over full-screen apps, type-to-search, keyboard-driven
 - **Results window (⌥⇧F)**: sortable table, multi-select, native context menus, Quick Look
 - **Directory Assist (experimental)**: when another app opens a save or open dialog, a folder search field appears next to it — ↵ jumps the dialog there (off by default; needs the Device Control and Data Access permission)
+- **Finder ⌘X Cut (experimental)**: ⌘X cuts files in Finder; ⌘V moves them. Esc cancels (off by default; needs the Device Control and Data Access permission)
+- **⌘L Lock Screen (experimental)**: ⌘L locks the screen system-wide, with an editable per-app exclusion list (off by default; needs the Device Control and Data Access permission)
 - **In-app updates**: when a new version is available, the floating bar and results window show a hint; download, install and relaunch in one step
 - **Bilingual UI**: English / 简体中文, follows the system by default
 
