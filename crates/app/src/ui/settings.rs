@@ -1102,6 +1102,12 @@ impl SettingsData {
             finder_cut: state.file.finder_cut,
             finder_cut_error: state.finder_cut_error.clone(),
             finder_cut_enable_prompt: state.finder_cut_enable_prompt,
+            // Task 7 接线:这里先只从落盘配置取持久的开关/排除名单,
+            // 错误与确认模态由设置状态在后续任务接管。
+            lock_screen: state.file.lock_screen,
+            lock_screen_error: None,
+            lock_screen_enable_prompt: false,
+            lock_excluded: state.file.lock_screen_excluded.clone(),
             update: update.phase().clone(),
             update_error: state.update_error,
             volumes: state.volumes.clone(),
@@ -1427,6 +1433,14 @@ fn apply_action(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Settin
             if save && !platform::panel_assist_trusted() {
                 crate::ui::spawn_panel_trust_watcher(ctx);
             }
+        }
+        SettingsAction::SetLockScreen(_)
+        | SettingsAction::OpenLockScreenAuth
+        | SettingsAction::DismissLockScreenEnable
+        | SettingsAction::ConfirmLockScreenEnable
+        | SettingsAction::AddLockExcludedApp
+        | SettingsAction::RemoveLockExcludedApp(_) => {
+            // Task 7 接线:⌘L 锁屏视图动作暂为占位,由设置状态处理接管。
         }
         SettingsAction::SetHidden(include) => {
             spawn_hidden_set(ctx, shared, include);
