@@ -38,6 +38,17 @@ pub fn cut_hud(n: usize) -> String {
     }
 }
 
+/// 托盘待授权项通用计数（≥2 项）：“2 项功能待授权…” / “2 features need permission…”。
+// 由托盘聚合在后续任务接入
+#[allow(dead_code)]
+pub fn tray_auth_pending(n: usize) -> String {
+    match lang() {
+        Lang::ZhHans => format!("{n} 项功能待授权…"),
+        Lang::En if n == 1 => "1 feature needs permission…".to_owned(),
+        Lang::En => format!("{n} features need permission…"),
+    }
+}
+
 /// "共 N 项" / "Total: N item(s)"。
 pub fn total_items(n: u32) -> String {
     match lang() {
@@ -214,6 +225,19 @@ mod tests {
         with_lang(Lang::En, || {
             assert_eq!(cut_hud(3), "Cut 3 · esc to cancel");
             assert_eq!(cut_hud(1), "Cut 1 · esc to cancel");
+        });
+    }
+
+    #[test]
+    fn tray_auth_pending_formats_in_both_languages() {
+        with_lang(Lang::ZhHans, || {
+            assert_eq!(tray_auth_pending(2), "2 项功能待授权…");
+            assert_eq!(tray_auth_pending(3), "3 项功能待授权…");
+        });
+        with_lang(Lang::En, || {
+            assert_eq!(tray_auth_pending(1), "1 feature needs permission…");
+            assert_eq!(tray_auth_pending(2), "2 features need permission…");
+            assert_eq!(tray_auth_pending(3), "3 features need permission…");
         });
     }
 }

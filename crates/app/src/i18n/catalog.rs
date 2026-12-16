@@ -112,6 +112,17 @@ catalog! {
     hud_cut_cancelled: "已取消剪切" / "Cut cancelled",
     tray_finder_cut_auth: "访达剪切待授权…" / "Finder Cut Needs Permission…",
     tray_auth_both: "2 项功能待授权…" / "2 Features Need Permission…",
+    // ⌘L 锁屏（设置行 + 确认模态 + 排除应用 + 托盘待授权）
+    row_lock_screen: "⌘L 锁屏" / "⌘L Lock Screen",
+    row_lock_screen_desc: "全局：按 ⌘L 立即锁定屏幕。排除名单里的应用保留原生 ⌘L。"
+        / "System-wide: press ⌘L to lock the screen immediately. Apps in the exclusion list keep their native ⌘L.",
+    lock_screen_enable_title: "开启 ⌘L 锁屏？" / "Enable ⌘L Lock Screen?",
+    lock_screen_enable_message: "开启后，在任意应用里按 ⌘L 都会锁定屏幕并拦截该按键；浏览器、访达等原生 ⌘L 也会被替换，如需保留请把它们加入排除名单。需要「设备控制和数据访问」权限，可在系统设置 → 隐私与安全性 → 设备控制和数据访问中随时关闭。"
+        / "Once enabled, ⌘L locks the screen in any app and is intercepted (native ⌘L in browsers and Finder is replaced too; add them to the exclusion list to keep it). Requires \"Device Control and Data Access\" permission; you can turn it off in System Settings → Privacy & Security → Device Control and Data Access.",
+    lock_exclude_group: "排除应用" / "Excluded Apps",
+    lock_exclude_add: "＋ 添加应用…" / "Add App…",
+    lock_exclude_empty: "未排除任何应用" / "No excluded apps",
+    tray_lock_screen_auth: "⌘L 锁屏待授权…" / "Lock Screen Needs Permission…",
     // 保存面板目录助手浮层
     overlay_hint: "输入目录名…" / "Type a directory name…",
     overlay_input_hint: "输入文字搜索，选择目录回车后自动跳转" / "Type to search; select a folder and press Return to jump",
