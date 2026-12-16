@@ -665,14 +665,29 @@ fn probe_log(type_: u32, event: *mut c_void) {
 fn focus_kind() -> FocusKind {
     let pid = FRONT_PID.load(Ordering::SeqCst);
     if pid <= 0 {
+        if PROBE.load(Ordering::SeqCst) {
+            log::info!("finder-cut 探针: focus read failed reason=pid pid={pid}");
+        }
         return FocusKind::Text;
     }
     let Some(app) = ax_ffi::app_element(pid) else {
+        if PROBE.load(Ordering::SeqCst) {
+            log::info!("finder-cut 探针: focus read failed reason=app_element pid={pid}");
+        }
         return FocusKind::Text;
     };
     ax_ffi::set_messaging_timeout(&app, 0.1);
-    let Some(focused) = ax_ffi::copy_attr(&app, attr::FOCUSED_ELEMENT) else {
-        return FocusKind::Text;
+    let focused = match ax_ffi::copy_attr_err(&app, attr::FOCUSED_UI_ELEMENT) {
+        Ok(el) => el,
+        Err(err) => {
+            if PROBE.load(Ordering::SeqCst) {
+                log::info!(
+                    "finder-cut 探针: focus read failed reason=copy_attr err={err} attr={} pid={pid}",
+                    attr::FOCUSED_UI_ELEMENT
+                );
+            }
+            return FocusKind::Text;
+        }
     };
     ax_ffi::set_messaging_timeout(&focused, 0.1);
     let role = ax_ffi::attr_string(&focused, attr::ROLE);

@@ -193,6 +193,8 @@ pub mod attr {
     pub const WINDOWS: &str = "AXWindows";
     pub const FOCUSED_WINDOW: &str = "AXFocusedWindow";
     pub const FOCUSED_ELEMENT: &str = "AXFocusedElement";
+    /// 应用元素上的真实焦点属性名(HIServices kAXFocusedUIElementAttribute)。
+    pub const FOCUSED_UI_ELEMENT: &str = "AXFocusedUIElement";
     /// 窗口主/焦点态(保存面板重新夺回键盘焦点用;可设置性因 app 而异)。
     pub const MAIN: &str = "AXMain";
     pub const FOCUSED: &str = "AXFocused";
