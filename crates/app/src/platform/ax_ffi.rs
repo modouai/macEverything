@@ -401,7 +401,6 @@ pub fn attr_settable(el: &AXRef, attr: &str) -> bool {
 }
 
 /// 设 AX 调用超时(秒)。Finder 忙时不让单次查询把 tap 回调拖长。
-#[allow(dead_code)] // 后续任务接入
 pub fn set_messaging_timeout(el: &AXRef, secs: f32) {
     // 返回码不阻断主流程(设置失败仅退化为系统默认等待)。
     // SAFETY:el 为存活 AX 元素;常数参数。
@@ -412,7 +411,6 @@ pub fn set_messaging_timeout(el: &AXRef, secs: f32) {
 ///
 /// SAFETY 契约:调用方保证 `p` 为调用方拥有的 +1 引用,且调用后不再使用 `p`
 /// (悬垂指针/重复释放在此处无法检测)。
-#[allow(dead_code)] // 后续任务接入
 pub unsafe fn cf_release(p: *mut c_void) {
     if p.is_null() {
         return;

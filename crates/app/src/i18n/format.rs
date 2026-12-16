@@ -29,8 +29,6 @@ pub fn items(n: u32) -> String {
 
 /// ⌘X 剪切 HUD：“已剪切 3 个项目 · esc 取消” / “Cut 3 · esc to cancel”。
 /// 英文不用 items 复数（避免 “Cut 1 items” 一类语法）；数字本身已足够。
-// 由 HUD/平台层在后续任务接入
-#[allow(dead_code)]
 pub fn cut_hud(n: usize) -> String {
     match lang() {
         Lang::ZhHans => format!("已剪切 {n} 个项目 · esc 取消"),

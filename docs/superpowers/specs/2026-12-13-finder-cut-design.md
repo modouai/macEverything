@@ -85,7 +85,7 @@ Finder keyDown Esc（Armed，焦点非文本）
 | 相位 | 含义 | 进入 | 离开 |
 |---|---|---|---|
 | Idle | 无剪切 | 初始 / 关闭开关 | ⌘X（非文本焦点）→ Arming |
-| Arming | 已发 ⌘C，等剪贴板出现变化（≤2 秒） | ⌘X | 变化且含文件 URL → Armed；变化但不含文件 URL → Idle；超时 → Idle；期间再按 ⌘X → 重新开始 |
+| Arming | 已发 ⌘C，等剪贴板出现变化（≤2 秒） | ⌘X | 变化且含文件 URL → Armed；变化但不含文件 URL → 继续等待至 2 秒超时（容忍 Finder 多步写入）；超时 → Idle；期间再按 ⌘X → 重新开始 |
 | Armed | 已剪切，记录代数 g 与 settle 截止 | Arming 成功 | settle 窗内再变化 → 更新 g（同一次复制的多步写入）；窗外再变化 → 惰性失效；⌘V：g 相符 → 吞掉合成 ⌥⌘V 并回 Idle；不相符 → 回 Idle 放行；Esc → 通知主线程取消并回 Idle；关闭开关 → Idle |
 
 - `before`（发 ⌘C 前的代数）必须在发 ⌘C 之前读，因此「读代数 + 发 ⌘C + 轮询」全部在主线程（`NSPasteboard` 访问统一在主线程）。tap 回调只触发一次「开始剪切」通知。

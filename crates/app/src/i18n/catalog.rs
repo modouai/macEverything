@@ -5,8 +5,6 @@
 macro_rules! catalog {
     ($( $field:ident : $zh:literal / $en:literal ),* $(,)?) => {
         #[derive(Debug, Clone, Copy)]
-        // 文案目录条目可能先于消费方加入，完整性由单测保证
-        #[allow(dead_code)]
         pub struct Strings {
             $( pub $field: &'static str, )*
         }
@@ -26,7 +24,7 @@ macro_rules! catalog {
         }
 
         /// 测试清单（key, 中文, English）；仅供单测，生产不读。
-        #[allow(dead_code)]
+        #[cfg(test)]
         pub fn all_entries() -> &'static [(&'static str, &'static str, &'static str)] {
             &[ $( (stringify!($field), $zh, $en), )* ]
         }

@@ -60,19 +60,17 @@ pub fn post_combo(pid: Option<i32>, keycode: u16, flags: u64) {
 }
 
 // —— 修饰位与键码常量(CGEventTypes.h / Events.h) ——
-#[allow(dead_code)] // 后续任务接入
 pub const FLAG_CTRL: u64 = 0x0004_0000;
-#[allow(dead_code)] // 后续任务接入
 pub const FLAG_ALT: u64 = 0x0008_0000;
 /// 设备无关修饰位合计(Shift/Ctrl/Alt/Cmd)。Fn/CapsLock/NumericPad 位不在内;
-/// 判定「恰好纯 ⌘」时上游按这些位放行。
-#[allow(dead_code)] // 后续任务接入
+/// 判定「恰好纯 ⌘」时上游按这些位放行（仅单测钉 CoreGraphics 契约）。
+#[cfg(test)]
 pub const FLAG_MODS: u64 = FLAG_SHIFT | FLAG_CTRL | FLAG_ALT | FLAG_CMD;
-#[allow(dead_code)] // 后续任务接入
+#[cfg(test)]
 pub const KEY_X: u16 = 0x07;
-#[allow(dead_code)] // 后续任务接入
+/// kVK_ANSI_C（访达 ⌘X 剪切合成 ⌘C 用）。
 pub const KEY_C: u16 = 0x08;
-#[allow(dead_code)] // 后续任务接入
+#[cfg(test)]
 pub const KEY_ESC: u16 = 0x35;
 /// kVK_ANSI_Q(合成系统「锁定屏幕」快捷键 ⌃⌘Q 用)。
 pub const KEY_Q: u16 = 0x0C;
@@ -80,6 +78,7 @@ pub const KEY_Q: u16 = 0x0C;
 pub const MARKER: i64 = 0x4D43_4558; // "MCEX"
 pub const FIELD_KEYCODE: i32 = 9;
 pub const FIELD_AUTOREPEAT: i32 = 8;
+#[cfg(test)]
 pub const FIELD_KEYBOARD_TYPE: i32 = 10;
 pub const FIELD_SOURCE_USER_DATA: i32 = 42;
 pub const EVENT_KEY_DOWN: u32 = 10;
@@ -91,15 +90,12 @@ pub const TAP_OPTION_DEFAULT: u32 = 0;
 const TAP_DISABLED_BY_TIMEOUT: u32 = u32::MAX - 1;
 const TAP_DISABLED_BY_USER_INPUT: u32 = u32::MAX;
 
-#[allow(dead_code)] // 后续任务接入
 pub fn tap_disabled(type_: u32) -> bool {
     matches!(type_, TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER_INPUT)
 }
-#[allow(dead_code)] // 后续任务接入
 pub fn is_key_down(type_: u32) -> bool {
     type_ == EVENT_KEY_DOWN
 }
-#[allow(dead_code)] // 后续任务接入
 pub fn is_key_up(type_: u32) -> bool {
     type_ == EVENT_KEY_UP
 }
@@ -124,7 +120,6 @@ extern "C" {
     ) -> *mut c_void;
     fn CFMachPortInvalidate(port: *mut c_void);
     fn CFRunLoopAddSource(rl: *mut c_void, src: *mut c_void, mode: *const c_void);
-    #[allow(dead_code)] // 仅 KeyboardTap::drop 使用(类型后续任务接入)
     fn CFRunLoopRemoveSource(rl: *mut c_void, src: *mut c_void, mode: *const c_void);
 }
 
@@ -138,7 +133,6 @@ pub type CGEventTapCallBack = extern "C" fn(
 
 /// 会话级键盘事件 tap(keyDown + keyUp)。只能在创建它的线程 attach/使用
 /// (裸指针非 Send,由类型系统保证)。
-#[allow(dead_code)] // 后续任务接入
 pub struct KeyboardTap {
     tap: *mut c_void,
     source: *mut c_void,
@@ -146,7 +140,6 @@ pub struct KeyboardTap {
     runloop: Cell<*mut c_void>,
 }
 
-#[allow(dead_code)] // 后续任务接入
 impl KeyboardTap {
     /// 创建 tap + runloop source。无辅助功能授权时 CGEventTapCreate 返回空。
     pub fn create(callback: CGEventTapCallBack) -> Option<Self> {
@@ -221,27 +214,18 @@ impl Drop for KeyboardTap {
     }
 }
 
-#[allow(dead_code)] // 后续任务接入
 pub fn event_keycode(ev: *mut c_void) -> u16 {
     // SAFETY:ev 为 tap 回调给的有效 CGEvent。
     unsafe { CGEventGetIntegerValueField(ev, FIELD_KEYCODE) as u16 }
 }
-#[allow(dead_code)] // 后续任务接入
 pub fn event_autorepeat(ev: *mut c_void) -> bool {
     // SAFETY:同上。
     unsafe { CGEventGetIntegerValueField(ev, FIELD_AUTOREPEAT) != 0 }
 }
-#[allow(dead_code)] // 后续任务接入
-pub fn event_keyboard_type(ev: *mut c_void) -> u32 {
-    // SAFETY:同上。
-    unsafe { CGEventGetIntegerValueField(ev, FIELD_KEYBOARD_TYPE) as u32 }
-}
-#[allow(dead_code)] // 后续任务接入
 pub fn event_flags(ev: *mut c_void) -> u64 {
     // SAFETY:同上。
     unsafe { CGEventGetFlags(ev) }
 }
-#[allow(dead_code)] // 后续任务接入
 pub fn event_is_ours(ev: *mut c_void) -> bool {
     // SAFETY:同上。
     unsafe { CGEventGetIntegerValueField(ev, FIELD_SOURCE_USER_DATA) == MARKER }

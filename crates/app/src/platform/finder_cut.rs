@@ -1,36 +1,22 @@
 //! 访达 ⌘X 剪切的跨平台纯逻辑：相位状态机、按键分类、HUD 时序与定位。
 //!
-//! 平台层（`finder_cut_mac`）只做 I/O——事件 tap、AX、剪贴板、窗口；全部决策
+//! 平台层（`key_tap_mac`）只做 I/O——事件 tap、AX、剪贴板、窗口；全部决策
 //! 在这里，单测可在任意平台跑（与 `panel_assist` 同款）。
 
-// 以下纯逻辑项由后续任务（平台层 `finder_cut_mac` 与 UI 接线）消费；
-// 本提交仅有单测调用，逐项 allow 放行 dead_code。
-#[allow(dead_code)]
 pub const COPY_TIMEOUT_MS: u64 = 2_000;
-#[allow(dead_code)]
 pub const SETTLE_MS: u64 = 500;
-#[allow(dead_code)]
 pub const KEY_X_ANSI: u16 = 0x07;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const KEY_C_ANSI: u16 = 0x08;
-#[allow(dead_code)]
 pub const KEY_V_ANSI: u16 = 0x09;
-#[allow(dead_code)]
 pub const KEY_L_ANSI: u16 = 0x25; // kVK_ANSI_L
-#[allow(dead_code)]
 pub const KEY_ESCAPE: u16 = 0x35;
-#[allow(dead_code)]
 pub const HUD_FADE_IN_MS: u64 = 150;
-#[allow(dead_code)]
 pub const HUD_HOLD_MS: u64 = 1_200;
-#[allow(dead_code)]
 pub const HUD_FADE_OUT_MS: u64 = 250;
-#[allow(dead_code)]
 pub const HUD_STEP_MS: u64 = 25;
-#[allow(dead_code)]
 pub const HUD_TOP_INSET: f64 = 110.0;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
     Cut,
@@ -41,7 +27,6 @@ pub enum KeyKind {
 }
 
 /// 主线程预解析出的键码表（布局翻译一次算好；tap 线程只读原子，不调 TIS/UCKeyTranslate）。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyMap {
     pub cut: u16,
@@ -49,7 +34,6 @@ pub struct KeyMap {
     pub lock: u16,
 }
 
-#[allow(dead_code)]
 impl Default for KeyMap {
     fn default() -> Self {
         Self {
@@ -62,7 +46,6 @@ impl Default for KeyMap {
 
 /// 从「键码 → 按住 ⌘ 时输入的字符」翻译器解析键码表：命中 x/v/l 的键码各取首个；
 /// 翻译器 None（布局不可用或个别键位无翻译）不参与判定，保留 ANSI 默认值。
-#[allow(dead_code)]
 pub fn keymap_from_translator<F: FnMut(u16) -> Option<char>>(mut translate: F) -> KeyMap {
     let mut map = KeyMap::default();
     let (mut found_cut, mut found_paste, mut found_lock) = (false, false, false);
@@ -90,7 +73,6 @@ pub fn keymap_from_translator<F: FnMut(u16) -> Option<char>>(mut translate: F) -
 }
 
 /// 键码 → 键种（tap 线程用；Esc 恒 0x35）。
-#[allow(dead_code)]
 pub fn classify_keycode(keymap: KeyMap, keycode: u16) -> KeyKind {
     if keycode == KEY_ESCAPE {
         KeyKind::Escape
@@ -105,7 +87,6 @@ pub fn classify_keycode(keymap: KeyMap, keycode: u16) -> KeyKind {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
     pub command: bool,
@@ -114,14 +95,12 @@ pub struct Mods {
     pub control: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusKind {
     Text,
     NonText,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhaseTag {
     Idle,
@@ -129,7 +108,6 @@ pub enum PhaseTag {
     Armed,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutPhase {
     Idle,
@@ -143,7 +121,6 @@ pub enum CutPhase {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapDecision {
     Pass,
@@ -152,21 +129,18 @@ pub enum TapDecision {
     Cancel,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickEvent {
     Armed { count: usize },
     Expired,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tracker {
     pub phase: CutPhase,
     pub watching: bool,
 }
 
-#[allow(dead_code)]
 pub fn classify_key(translated: Option<char>, keycode: u16) -> KeyKind {
     if keycode == KEY_ESCAPE {
         return KeyKind::Escape;
@@ -185,7 +159,6 @@ pub fn classify_key(translated: Option<char>, keycode: u16) -> KeyKind {
     }
 }
 
-#[allow(dead_code)]
 pub fn role_is_text(role: Option<&str>, value_settable: bool) -> bool {
     let Some(role) = role else {
         return true; // 读不到按文本:宁可多放行,不可吃掉文字剪切
@@ -194,7 +167,6 @@ pub fn role_is_text(role: Option<&str>, value_settable: bool) -> bool {
     TEXT_ROLES.contains(&role) && value_settable
 }
 
-#[allow(dead_code)]
 pub fn decide_tap(
     phase: CutPhase,
     kind: KeyKind,
@@ -225,7 +197,6 @@ pub fn hud_is_terminal_step(index: usize, len: usize) -> bool {
     len > 0 && index + 1 == len
 }
 
-#[allow(dead_code)]
 pub fn hud_schedule() -> Vec<(u64, f32)> {
     let mut out = Vec::with_capacity(17);
     out.push((0, 0.0));
@@ -243,7 +214,6 @@ pub fn hud_schedule() -> Vec<(u64, f32)> {
     out
 }
 
-#[allow(dead_code)]
 pub fn hud_origin(visible: (f64, f64, f64, f64), size: (f64, f64)) -> (f64, f64) {
     let (vx, vy, vw, vh) = visible;
     let (w, h) = size;
@@ -252,7 +222,6 @@ pub fn hud_origin(visible: (f64, f64, f64, f64), size: (f64, f64)) -> (f64, f64)
     (x, y)
 }
 
-#[allow(dead_code)]
 impl Mods {
     pub fn command_only(self) -> bool {
         self.command && !self.option && !self.shift && !self.control
@@ -262,11 +231,10 @@ impl Mods {
     }
 }
 
-#[allow(dead_code)]
 const GEN_MASK: u64 = (1 << 56) - 1;
 
-#[allow(dead_code)]
 impl CutPhase {
+    #[cfg(test)]
     pub fn tag(self) -> PhaseTag {
         match self {
             CutPhase::Idle => PhaseTag::Idle,
@@ -292,14 +260,7 @@ impl CutPhase {
     }
 }
 
-#[allow(dead_code)]
 impl Tracker {
-    pub fn idle() -> Self {
-        Self {
-            phase: CutPhase::Idle,
-            watching: false,
-        }
-    }
     pub fn start(now_ms: u64, generation: i64) -> Self {
         Self {
             phase: CutPhase::Arming {

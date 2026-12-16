@@ -200,3 +200,4 @@ M0 实机（在 finder-cut M0 探针基础上新增，`MCE_LOCK_SCREEN_PROBE=1`�
 - 排除名单按 bundle ID，无通配；同一个 bundle 的多个副本一起生效。
 - 锁屏无确认/提示（锁屏本身就是反馈）。
 - 无法为不同应用设置不同锁屏键。
+- 前台切换依赖 `NSWorkspace` 激活通知更新原子缓存（`FRONT_PID`/`FRONT_FINDER`/`FRONT_EXCLUDED`）；通知到达前的极短窗口可能沿用上一次前台判定（未在每次按键事件上复核）。
