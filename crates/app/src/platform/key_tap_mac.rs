@@ -67,6 +67,8 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static TAP_OK: AtomicBool = AtomicBool::new(false);
 /// 重试链是否在途(避免多次调度叠加多条重试链)。
 static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// tap 线程创建重试链是否在途(避免 spawn 失败后叠加多条重试链)。
+static SPAWN_RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THREAD_SRC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static THREAD_RL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// 探针模式(逐键日志;MCE_FINDER_CUT_PROBE=1 / MCE_LOCK_SCREEN_PROBE=1)。
@@ -104,8 +106,8 @@ thread_local! {
     static HUD: RefCell<Option<Hud>> = const { RefCell::new(None) };
     /// HUD 代际(显示中再次剪切时作废旧淡出链)。
     static HUD_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// ⌘L 锁屏排除名单（bundle ID 集合；主线程独占读写）。
-    static LOCK_EXCLUDED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// ⌘L 锁屏排除名单（主线程独占读写；运行时复用 `lock_screen::is_excluded`）。
+    static LOCK_EXCLUDED: RefCell<Vec<ExcludedApp>> = const { RefCell::new(Vec::new()) };
 }
 
 struct TickChain {
@@ -135,10 +137,16 @@ pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
     install_input_source_observer();
     refresh_keymap();
     install_observer(mtm);
-    LOCK_EXCLUDED.with(|set| {
-        let mut set = set.borrow_mut();
-        set.clear();
-        set.extend(cfg.lock_excluded);
+    LOCK_EXCLUDED.with(|list| {
+        let mut list = list.borrow_mut();
+        *list = cfg
+            .lock_excluded
+            .into_iter()
+            .map(|bundle_id| ExcludedApp {
+                bundle_id,
+                name: String::new(),
+            })
+            .collect();
     });
     // 先重算 FRONT_*（新排除名单已就位），再发布启用位，避免 tap 线程在
     // LOCK_ENABLED=true 与 FRONT_EXCLUDED 旧值之间的窗口期误判。
@@ -151,17 +159,14 @@ pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
     log::info!("key-tap: sync cut={finder_cut} lock={lock_screen} excluded={excluded_count}");
     let any = finder_cut || lock_screen;
     if any {
-        note_frontmost();
         let ok = spawn_thread();
         if !ok {
-            FINDER_CUT_ENABLED.store(false, Ordering::SeqCst);
-            LOCK_ENABLED.store(false, Ordering::SeqCst);
-            reset_cut_state();
-            end_activity();
-            note_frontmost();
+            log::warn!("key-tap: tap 线程启动失败,配置保留并按 1s 上限重试");
+            maybe_schedule_spawn_retry();
             return false;
         }
         begin_activity();
+        note_frontmost();
         maybe_schedule_retry();
         true
     } else {
@@ -174,6 +179,51 @@ pub fn key_hooks_sync(cfg: KeyHookConfig) -> bool {
 
 fn any_enabled() -> bool {
     FINDER_CUT_ENABLED.load(Ordering::SeqCst) || LOCK_ENABLED.load(Ordering::SeqCst)
+}
+
+/// 调度 tap 线程创建重试(主线程;1 秒一次,至多 attempts_left 次)。成功即
+/// 补齐 activity/前台观察/后续 tap 重试;耗尽后关闭运行时并停 tap。
+fn schedule_spawn_retry(attempts_left: u32) {
+    if attempts_left == 0 {
+        SPAWN_RETRY_ACTIVE.store(false, Ordering::SeqCst);
+        return;
+    }
+    let Ok(when) = dispatch2::DispatchTime::try_from(Duration::from_secs(1)) else {
+        SPAWN_RETRY_ACTIVE.store(false, Ordering::SeqCst);
+        return;
+    };
+    let _ = dispatch2::DispatchQueue::main().after(when, move || {
+        if !any_enabled() {
+            SPAWN_RETRY_ACTIVE.store(false, Ordering::SeqCst);
+            return;
+        }
+        if spawn_thread() {
+            SPAWN_RETRY_ACTIVE.store(false, Ordering::SeqCst);
+            begin_activity();
+            note_frontmost();
+            maybe_schedule_retry();
+            log::info!("key-tap: tap 线程重试启动成功");
+            return;
+        }
+        if attempts_left <= 1 {
+            log::warn!("key-tap: tap 线程创建重试耗尽,关闭键盘钩子运行时");
+            SPAWN_RETRY_ACTIVE.store(false, Ordering::SeqCst);
+            FINDER_CUT_ENABLED.store(false, Ordering::SeqCst);
+            LOCK_ENABLED.store(false, Ordering::SeqCst);
+            reset_cut_state();
+            end_activity();
+            note_frontmost();
+            return;
+        }
+        schedule_spawn_retry(attempts_left - 1);
+    });
+}
+
+fn maybe_schedule_spawn_retry() {
+    if SPAWN_RETRY_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    schedule_spawn_retry(30);
 }
 
 /// 需要时启动授权延迟生效的重试链(tap 线程在、任一功能启用且 tap 未建)。
@@ -270,9 +320,8 @@ fn refresh_front_atoms() {
         }
         None => (0, None, false),
     };
-    let excluded = bundle
-        .as_deref()
-        .is_some_and(|b| LOCK_EXCLUDED.with(|set| set.borrow().contains(b)));
+    let excluded =
+        LOCK_EXCLUDED.with(|list| lock_screen::is_excluded(&list.borrow(), bundle.as_deref()));
     // 先写 pid 再写启用位(均 SeqCst):tap 线程不会看到 FRONT_FINDER=true 却配
     // 非访达 pid;非访达时 pid 恒写 0(M0 实机修订)。
     let finder_pid = if is_finder { pid } else { 0 };
@@ -496,22 +545,41 @@ fn on_key_up(event: *mut c_void) -> *mut c_void {
     }
 }
 
+/// 首次按下/重复按下的处置(纯逻辑;非 held 的 autorepeat 是系统重复键,必须放行)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepeatAction {
+    /// 被处理键的自动重复:吞掉。
+    Swallow,
+    /// 正常首次按下(或漏 keyUp 后的新按下):进入决策。
+    Process,
+    /// 非 held 键的自动重复:原样放行。
+    Pass,
+}
+
+fn keydown_repeat_action(held_contains: bool, autorepeat: bool) -> RepeatAction {
+    match (held_contains, autorepeat) {
+        (true, true) => RepeatAction::Swallow,
+        (false, true) => RepeatAction::Pass,
+        _ => RepeatAction::Process,
+    }
+}
+
 fn on_key_down(event: *mut c_void) -> *mut c_void {
     let keycode = cg_events::event_keycode(event);
     let autorepeat = cg_events::event_autorepeat(event);
-    let mut repeat_of_held = false;
+    let mut action = RepeatAction::Process;
     HELD.with(|h| {
         let mut held = h.borrow_mut();
-        if held.contains(&keycode) {
-            if autorepeat {
-                repeat_of_held = true;
-            } else {
-                held.remove(&keycode); // 漏掉的 keyUp:按新的首次按下处理
-            }
+        let contained = held.contains(&keycode);
+        action = keydown_repeat_action(contained, autorepeat);
+        if contained && !autorepeat {
+            held.remove(&keycode); // 漏掉的 keyUp:按新的首次按下处理
         }
     });
-    if repeat_of_held {
-        return std::ptr::null_mut();
+    match action {
+        RepeatAction::Swallow => return std::ptr::null_mut(),
+        RepeatAction::Pass => return event,
+        RepeatAction::Process => {}
     }
 
     let cut_on = FINDER_CUT_ENABLED.load(Ordering::SeqCst) && FRONT_FINDER.load(Ordering::SeqCst);
@@ -625,7 +693,8 @@ fn begin_arming(seq: u64) {
     if ARM_SEQ.load(Ordering::SeqCst) != seq {
         return; // 期间又按了一次 ⌘X / 剪切已被消费:旧请求作废
     }
-    if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) || FRONT_PID.load(Ordering::SeqCst) <= 0 {
+    let pid = FRONT_PID.load(Ordering::SeqCst);
+    if !FINDER_CUT_ENABLED.load(Ordering::SeqCst) || pid <= 0 {
         PHASE.store(CutPhase::Idle.pack(), Ordering::SeqCst);
         CHAIN.with(|c| *c.borrow_mut() = None);
         return;
@@ -641,7 +710,6 @@ fn begin_arming(seq: u64) {
             last_count: 0,
         });
     });
-    let pid = FRONT_PID.load(Ordering::SeqCst);
     cg_events::post_combo(Some(pid), cg_events::KEY_C, cg_events::FLAG_CMD);
     schedule_tick(seq, 10);
     log::info!("finder-cut: ⌘X → ⌘C(代数 {generation})");
@@ -1349,5 +1417,24 @@ mod tests {
         assert_eq!(enable_transition(true, false), Some(false));
         assert_eq!(enable_transition(false, false), None);
         assert_eq!(enable_transition(true, true), None);
+    }
+
+    /// 重复键矩阵:held+auto 吞掉;非 held 的 autorepeat 一律放行(不得进入
+    /// Cut/Move/Lock 决策);其余按首次按下处理。
+    /// 突变「(false, true) 改回 Process」→ Pass 断言必红。
+    #[test]
+    fn keydown_repeat_action_matrix() {
+        assert_eq!(
+            keydown_repeat_action(true, true),
+            RepeatAction::Swallow,
+            "已吞键的自动重复一并吞掉"
+        );
+        assert_eq!(
+            keydown_repeat_action(false, true),
+            RepeatAction::Pass,
+            "非 held 的自动重复必须原样放行"
+        );
+        assert_eq!(keydown_repeat_action(true, false), RepeatAction::Process);
+        assert_eq!(keydown_repeat_action(false, false), RepeatAction::Process);
     }
 }

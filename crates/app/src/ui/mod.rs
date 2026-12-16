@@ -795,6 +795,45 @@ fn bridge_panel_events(
 /// 辅助功能授权等待器去重闸(同一时刻至多一个轮询线程)。
 static TRUST_WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// 三项功能的生效位：设置开启 ∧ 辅助功能已授权。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct EffectiveFeatures {
+    pub panel_assist: bool,
+    pub finder_cut: bool,
+    pub lock_screen: bool,
+}
+
+/// 由设置开关与授权状态计算三项有效启用位（纯函数）。
+pub(crate) fn effective_features(
+    save_panel_assist: bool,
+    finder_cut: bool,
+    lock_screen: bool,
+    trusted: bool,
+) -> EffectiveFeatures {
+    EffectiveFeatures {
+        panel_assist: platform::panel_assist::effective_enabled(save_panel_assist, trusted),
+        finder_cut: finder_cut && trusted,
+        lock_screen: lock_screen && trusted,
+    }
+}
+
+/// 授权跃迁后的启用位与键盘钩子同步需求（纯函数）。
+///
+/// `pending` 只看 `finder_cut` / `lock_screen` 是否相对旧值变化（保存面板助手
+/// 不依赖事件 tap，不需要触发 `key_hooks_sync`）。
+pub(crate) fn trust_enable_plan(
+    save_panel_assist: bool,
+    finder_cut: bool,
+    lock_screen: bool,
+    trusted: bool,
+    prev_finder_cut: bool,
+    prev_lock_screen: bool,
+) -> (EffectiveFeatures, bool) {
+    let next = effective_features(save_panel_assist, finder_cut, lock_screen, trusted);
+    let pending = next.finder_cut != prev_finder_cut || next.lock_screen != prev_lock_screen;
+    (next, pending)
+}
+
 /// 尝试占用授权等待器槽位:true = 本调用取得所有权。
 fn claim_trust_watcher(slot: &AtomicBool) -> bool {
     !slot.swap(true, Ordering::SeqCst)
@@ -812,35 +851,33 @@ fn claim_trust_watcher(slot: &AtomicBool) -> bool {
 /// 否则表现为「必须重启 App 才生效」(2026-11-06 实机反馈)。
 pub(crate) fn refresh_panel_assist_trust_shared(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
     let trusted = platform::panel_assist_trusted();
-    let (last_trusted, save, cut_save, lock_save) = {
+    let (last_trusted, save, cut_save, lock_save, prev_cut, prev_lock) = {
         let s = lock_shared(shared);
         (
             s.panel_assist_trusted,
             s.settings.file.save_panel_assist,
             s.settings.file.finder_cut,
             s.settings.file.lock_screen,
+            s.finder_cut_enabled,
+            s.lock_screen_enabled,
         )
     };
     if trusted == last_trusted {
         return;
     }
-    let enabled = platform::panel_assist::effective_enabled(save, trusted);
+    let (next, hooks_pending) =
+        trust_enable_plan(save, cut_save, lock_save, trusted, prev_cut, prev_lock);
     {
         let mut s = lock_shared(shared);
         s.panel_assist_trusted = trusted;
-        s.panel_assist_enabled = enabled;
-        if enabled {
+        s.panel_assist_enabled = next.panel_assist;
+        if next.panel_assist {
             // 幂等置位;ROOT logic 消费时若 detector 已在运行会跳过启动。
             s.panel_detector_start_pending = true;
         }
-        let cut_enabled = cut_save && trusted;
-        if s.finder_cut_enabled != cut_enabled {
-            s.finder_cut_enabled = cut_enabled;
-            s.key_hooks_sync_pending = true;
-        }
-        let lock_enabled = lock_save && trusted;
-        if s.lock_screen_enabled != lock_enabled {
-            s.lock_screen_enabled = lock_enabled;
+        s.finder_cut_enabled = next.finder_cut;
+        s.lock_screen_enabled = next.lock_screen;
+        if hooks_pending {
             s.key_hooks_sync_pending = true;
         }
     }
@@ -1005,12 +1042,15 @@ impl App {
         // 保存面板助手:开关开且未授权 → 提示一次(仅 log + 托盘项,不弹窗;
         // design §3.2;托盘菜单项由 tray::install 在本调用前按同一条件挂载)。
         let panel_assist_trusted = crate::platform::panel_assist_trusted();
-        let panel_assist_enabled = platform::panel_assist::effective_enabled(
+        let features = effective_features(
             settings_file.save_panel_assist,
+            settings_file.finder_cut,
+            settings_file.lock_screen,
             panel_assist_trusted,
         );
-        let finder_cut_enabled = settings_file.finder_cut && panel_assist_trusted;
-        let lock_screen_enabled = settings_file.lock_screen && panel_assist_trusted;
+        let panel_assist_enabled = features.panel_assist;
+        let finder_cut_enabled = features.finder_cut;
+        let lock_screen_enabled = features.lock_screen;
         let lock_excluded: Vec<String> = settings_file
             .lock_screen_excluded
             .iter()
@@ -2482,6 +2522,52 @@ mod tests {
                 data_dir: std::path::PathBuf::new(),
             },
         )
+    }
+
+    /// 有效启用位 = 设置开启 ∧ 授权；仅键盘钩子相关位变化才需要同步运行时。
+    /// 突变「finder_cut 漏 && trusted」或 pending 恒 false → 对应断言必红。
+    #[test]
+    fn effective_features_and_trust_plan_matrix() {
+        let untrusted = effective_features(true, true, true, false);
+        assert_eq!(
+            untrusted,
+            EffectiveFeatures {
+                panel_assist: false,
+                finder_cut: false,
+                lock_screen: false,
+            },
+            "未授权时全部关闭"
+        );
+        let all_on = effective_features(true, true, true, true);
+        assert_eq!(
+            all_on,
+            EffectiveFeatures {
+                panel_assist: true,
+                finder_cut: true,
+                lock_screen: true,
+            }
+        );
+        let partial = effective_features(false, true, false, true);
+        assert_eq!(
+            partial,
+            EffectiveFeatures {
+                panel_assist: false,
+                finder_cut: true,
+                lock_screen: false,
+            }
+        );
+
+        let (next, pending) = trust_enable_plan(true, true, false, true, false, false);
+        assert!(next.panel_assist && next.finder_cut && !next.lock_screen);
+        assert!(pending, "⌘X 剪切由关到开必须置键盘钩子 pending");
+
+        let (next, pending) = trust_enable_plan(true, false, false, true, false, false);
+        assert!(next.panel_assist && !next.finder_cut && !next.lock_screen);
+        assert!(!pending, "仅保存面板助手变化不需要键盘钩子同步");
+
+        let (next, pending) = trust_enable_plan(false, true, false, false, true, false);
+        assert!(!next.finder_cut);
+        assert!(pending, "授权撤销关闭 ⌘X 剪切必须置键盘钩子 pending");
     }
 
     /// 授权等待器去重闸:同一时刻只允许一个线程;退出复位后可再次启动。
