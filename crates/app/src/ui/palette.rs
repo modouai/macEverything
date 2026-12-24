@@ -1098,7 +1098,6 @@ impl PaletteState {
                             ui.spacing_mut().item_spacing.y = tk::ROW_GAP;
                             for (i, e) in results.iter().take(rows).enumerate() {
                                 let is_sel = i == selected;
-                                let texture = icons.icon(ui.ctx(), e);
                                 let row = draw_result_row(
                                     ui,
                                     e,
@@ -1106,7 +1105,7 @@ impl PaletteState {
                                     &t,
                                     panel_origin.x,
                                     panel_w,
-                                    texture,
+                                    icons,
                                 );
                                 let action =
                                     row_pointer_action(row.clicked(), row.double_clicked());
@@ -1995,7 +1994,7 @@ fn draw_result_row(
     t: &tk::Palette,
     panel_x: f32,
     panel_w: f32,
-    draw: Option<icons::IconDraw>,
+    icons: &mut icons::IconCache,
 ) -> egui::Response {
     // 占位分配（只为拿滚动区的 y 与点击响应）。
     let (slot, resp) = ui.allocate_exact_size(
@@ -2009,6 +2008,14 @@ fn draw_result_row(
         egui::pos2(panel_x + tk::LIST_SIDE_PAD, slot.min.y),
         egui::vec2(panel_w - 2.0 * tk::LIST_SIDE_PAD, tk::ROW_H),
     );
+    // 视口外行:占位保留(滚动几何 / at_bottom 增量渲染 / scroll_to_rect 全靠它),
+    // 跳过图标请求与内容绘制。物化行 ≠ 可见行(滚到底 +20 无上限),全部物化行
+    // 每帧触碰图标缓存会与缓存容量互挤(LRU 互相驱逐 → 重新请求 → 新响应又驱逐
+    // 他行),APP 行在途帧退回通用类型图标,即「应用程序图标闪烁」(2026-12-24)。
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let draw = icons.icon(ui.ctx(), e);
     let bg = if is_sel {
         t.row_selected
     } else if resp.hovered() {
@@ -2758,6 +2765,7 @@ mod tests {
                             is_dir: true,
                         };
                         // 真实绘制一行选中行；提示几何须与 helper 完全一致。
+                        let mut icons = icons::IconCache::without_worker();
                         let _ = draw_result_row(
                             ui,
                             &entry,
@@ -2765,7 +2773,7 @@ mod tests {
                             &tk::palette(true),
                             0.0,
                             PANEL_W,
-                            None,
+                            &mut icons,
                         );
                         let hint = action_hint(true);
                         let measured = text_w(ui, hint, FONT_META);
@@ -3977,6 +3985,36 @@ mod tests {
                 "点击第 {row} 行（x={x}, 行内 y={dy}）应选中该行"
             );
         }
+    }
+
+    /// 视口外的物化行不得发起图标请求(2026-12-24 闪烁归因):悬浮条无行虚拟化,
+    /// 滚到底后物化行数(40)超过图标缓存容量,全部行每帧触碰缓存导致 LRU 互相
+    /// 驱逐 → APP 行在途帧退回通用类型图标,自持循环 = 图标闪烁。修复:视口外行
+    /// 保留占位分配(滚动几何不变)但跳过图标请求与绘制。突变(去掉可见性检查)必红。
+    #[test]
+    fn offscreen_rows_do_not_request_icons() {
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::new_for_test(
+            ctx.clone(),
+            DaemonPaths {
+                data_dir: std::path::PathBuf::from("/tmp/mce-probe"),
+            },
+            egui::ViewportId::ROOT,
+            None,
+        );
+        st.results = hits(40);
+        st.total = 40;
+        // 物化行数取滚到底后的值(视口仅 ~6 行)。
+        st.visible_rows = 40;
+        // 走帧让高度过渡收敛、列表实际绘制(同 result_row_click 探针口径)。
+        for _ in 0..12 {
+            probe_frame(&ctx, &mut st, vec![]);
+        }
+        let (paths, _types) = st.icons.pending_count();
+        assert!(
+            paths <= 8,
+            "视口(~6 行)之外的行不得发起图标请求,实际 {paths}(期望 ≤ 8 含裁剪边缘行)"
+        );
     }
 
     /// 下沿提示条：有 banner 时面板自然高恰好增加「分隔线 1 + 提示条 36」。
