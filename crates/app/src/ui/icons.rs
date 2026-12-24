@@ -493,11 +493,20 @@ impl IconCache {
 
     /// LRU 记账:命中的路径移到队尾(最近使用)。
     ///
-    /// O(容量)线性定位——容量 128,每行图标每帧一次,量级无虞。
+    /// O(容量)线性定位——每行图标每帧一次,量级无虞。
     fn touch(&mut self, path: &str) {
         if let Some(pos) = self.path_order.iter().position(|p| p == path) {
             let path = self.path_order.remove(pos).expect("position 有效");
             self.path_order.push_back(path);
+        }
+    }
+
+    /// 类型侧 LRU 记账(语义同 [`Self::touch`]):命中的 UTI 移到队尾,
+    /// 图集饱和淘汰时保住常用类型。
+    fn touch_type(&mut self, uti: &str) {
+        if let Some(pos) = self.type_order.iter().position(|u| u == uti) {
+            let uti = self.type_order.remove(pos).expect("position 有效");
+            self.type_order.push_back(uti);
         }
     }
 
@@ -550,6 +559,10 @@ impl IconCache {
             }
         };
         if let Some(id) = self.cached_type(&uti) {
+            // 命中也刷新类型 LRU(与路径侧 touch 同语义):图集饱和淘汰按
+            // type_order 头部取,不刷新会让会话早期入图集的常用类型(folder/
+            // document,恰在屏上)先被 FIFO 打掉,在屏行退回中性字形再重请求。
+            self.touch_type(&uti);
             return Some(id);
         }
         if self.failed_types.contains(&uti) || self.pending_types.contains(&uti) {
@@ -653,7 +666,10 @@ impl IconCache {
     /// 把一份 64×64 预乘 RGBA 放进图集,返回槽位;尺寸不符落败(不 panic)。
     ///
     /// 槽位分配顺序:释放槽 → 未用槽 → 纵向扩容;图集到上限(256 槽)时淘汰
-    /// 最旧类型图标腾槽。类型图标是共享资源(同 UTI 全列表复用),淘汰代价低。
+    /// 最旧类型图标腾槽;无类型可淘汰时驱逐**最久未用的路径图标**兜底——
+    /// MAX_PATH_ICONS 提到 128 后类型 + 路径槽位可逼近上限,无兜底会让
+    /// `place_icon` 落败(图标加载失败),有兜底则永远有槽可腾(驱逐遵循
+    /// LRU:被驱逐行下次绘制重新请求,与容量淘汰同一语义)。
     fn place_icon(&mut self, ctx: &egui::Context, rgba: &[u8]) -> Option<usize> {
         if rgba.len() != ICON_PX as usize * ICON_PX as usize * 4 {
             return None;
@@ -667,11 +683,23 @@ impl IconCache {
                 self.atlas.as_mut().expect("图集已建").write(slot, rgba);
                 return Some(slot);
             }
-            // 图集满:淘汰最旧类型图标腾槽(无类型可淘汰则放弃)。
-            let victim = self.type_order.pop_front()?;
-            if let Some(old) = self.type_icons.remove(&victim) {
+            // 图集满:先淘汰最旧类型图标(共享资源,同 UTI 全列表复用,代价低)。
+            if let Some(victim) = self.type_order.pop_front() {
+                if let Some(old) = self.type_icons.remove(&victim) {
+                    self.atlas.as_mut().expect("图集已建").free.push(old);
+                }
+                continue;
+            }
+            // 无类型可淘汰:驱逐 path_order 头部第一个占槽(Some)的路径条目。
+            let victim = self
+                .path_order
+                .iter()
+                .find(|p| matches!(self.path_icons.get(*p), Some(Some(_))))
+                .cloned()?;
+            if let Some(Some(old)) = self.path_icons.remove(&victim) {
                 self.atlas.as_mut().expect("图集已建").free.push(old);
             }
+            self.path_order.retain(|p| p != &victim);
         }
     }
 
@@ -1582,34 +1610,61 @@ mod tests {
         assert!((uv.height() * h - px).abs() < 0.01);
     }
 
-    /// 淘汰归还槽位复用:缓存满载后新图标应复用 LRU 释放的槽位,
-    /// 图集不无限扩容(行数受 [`ATLAS_MAX_ROWS`] 约束)。
+    /// 类型命中也刷新 LRU:命中的 UTI 移到 type_order 队尾,图集饱和淘汰
+    /// (按头部取)时保住常用类型。突变(去掉 touch_type)时 position 不变,本测红。
     #[test]
-    fn atlas_reuses_slots_freed_by_lru_eviction() {
+    fn type_hit_refreshes_lru_order() {
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::without_worker();
+        let entry = hit("a.jpg");
+        mark_path_checked(&mut cache, &entry);
+        cache
+            .key_to_uti
+            .insert("ext:jpg".to_owned(), "public.jpeg".to_owned());
+        let _ = put_type(&mut cache, &ctx, "public.jpeg", 1);
+        let _ = put_type(&mut cache, &ctx, "public.png", 2);
+        assert_eq!(
+            cache.type_order.iter().position(|u| u == "public.jpeg"),
+            Some(0)
+        );
+        // 命中 jpeg → 移到队尾。
+        let _ = cache.icon(&ctx, &entry);
+        assert_eq!(
+            cache.type_order.iter().position(|u| u == "public.jpeg"),
+            Some(1),
+            "类型命中应刷新 LRU(移到队尾),饱和淘汰才不会先打掉常用类型"
+        );
+    }
+
+    /// 饱和窗口的释放槽复用(取代旧 capacity+2 版本——其断言在「trim 忘归还
+    /// 槽」「alloc 不消费 free」两个突变下靠图集扩容依旧全绿,失去钉力):
+    /// 图集扩到上限后,trim 释放的槽必须被下一张图标复用,next 不增长。
+    /// 突变(lease 泄漏任一环)时 next 变 130,本测红。
+    #[test]
+    fn atlas_full_place_reuses_freed_path_slot() {
         let ctx = egui::Context::default();
         let mut cache = IconCache::without_worker();
         for i in 0..MAX_PATH_ICONS {
-            let path = format!("/tmp/mce-icon-test/reuse-{i}");
             let slot = cache.place_icon(&ctx, &rgba_fill(1)).unwrap();
-            cache.store_path_icon(path, Some(slot));
+            cache.store_path_icon(format!("/cap/{i}"), Some(slot));
         }
-        let atlas = cache.atlas.as_ref().unwrap();
-        assert!(
-            atlas.rows <= ATLAS_MAX_ROWS,
-            "图集行数必须受上限约束(实际 rows={})",
-            atlas.rows
+        // 图集 16 行(next=128)已满:这张触发扩容到 32 行;store 后 len=129,
+        // trim 淘汰 /cap/0 → 归还一槽。
+        let slot = cache.place_icon(&ctx, &rgba_fill(2)).unwrap();
+        cache.store_path_icon("/cap/new".to_owned(), Some(slot));
+        assert_eq!(cache.path_icons.len(), MAX_PATH_ICONS, "trim 保持硬上限");
+        let next_before = cache.atlas.as_ref().unwrap().next;
+        // 下一张图标必须复用 trim 释放的槽(next 不变),而非扩容或触发兜底驱逐。
+        let slot = cache.place_icon(&ctx, &rgba_fill(3)).unwrap();
+        cache.store_path_icon("/cap/new2".to_owned(), Some(slot));
+        assert_eq!(
+            cache.atlas.as_ref().unwrap().next,
+            next_before,
+            "必须复用 trim 释放的槽(释放槽泄漏时 next 会增长)"
         );
-        let next_before = atlas.next;
-        for i in 0..2 {
-            let path = format!("/tmp/mce-icon-test/reuse-extra-{i}");
-            let slot = cache.place_icon(&ctx, &rgba_fill(2)).unwrap();
-            cache.store_path_icon(path, Some(slot));
-        }
-        let atlas = cache.atlas.as_ref().unwrap();
         assert!(
-            atlas.next <= next_before + 2,
-            "满载后的新图标应复用 LRU 释放的槽位,不得继续扩容(next {next_before} → {})",
-            atlas.next
+            cache.path_icons.contains_key("/cap/2"),
+            "兜底驱逐不得越过已释放槽位(次旧条目应存活)"
         );
         assert_eq!(cache.path_icons.len(), MAX_PATH_ICONS, "硬上限不变");
     }
